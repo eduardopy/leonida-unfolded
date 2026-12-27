@@ -510,6 +510,7 @@ test("PXM draws during atlas upload and refreshes both independent texture bindi
       textures.get(control)!.view,
     );
     assert.equal(uniforms[0][9 * 4], 0);
+    assert.equal(uniforms[0][9 * 4 + 2], 0);
     ready = true;
     const loaded = draw();
     assert.equal(loaded.get(streetWebgpuRoadDetailArrayBinding), atlas.view);
@@ -560,6 +561,20 @@ test("PXM draws during atlas upload and refreshes both independent texture bindi
       displaced.get(streetWebgpuTerrainParallaxControlBinding),
       textures.get(control)!.view,
     );
+    assert.equal(uniforms.at(-1)![9 * 4 + 2], 0);
+
+    // The split UVs belong to the mesh. Uploading the displacement control
+    // must not switch the overlap on or off.
+    inputs.material = { ...inputs.material, spxSeam: true };
+    textures.delete(control);
+    assert.ok(draw());
+    assert.equal(uniforms.at(-1)![9 * 4 + 2], 1);
+    textures.set(control, image());
+    assert.equal(
+      draw().get(streetWebgpuTerrainParallaxControlBinding),
+      textures.get(control)!.view,
+    );
+    assert.equal(uniforms.at(-1)![9 * 4 + 2], 1);
   } finally {
     if (usage) Object.defineProperty(globalThis, "GPUBufferUsage", usage);
     else Reflect.deleteProperty(globalThis, "GPUBufferUsage");

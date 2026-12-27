@@ -666,7 +666,7 @@ export const streetWebgpuLayeredPassHot: StreetWebgpuLayeredPassHotMethods &
         pageMode,
         Number(bound.detailReady),
         Number(Boolean(normals?.some(Boolean))),
-        0,
+        Number(Boolean(material.spxSeam)),
         0,
         ...bound.detailLayers,
         ...(material.detail?.u ?? [0, 0, 0, 0]),
@@ -740,7 +740,12 @@ export const streetWebgpuLayeredPassHot: StreetWebgpuLayeredPassHotMethods &
       this.roadSurfaceSampler,
       // Terrain PXM uses a separate height march that the table shader does
       // not implement. Road parallax has its own branch in the shared shader.
-      sectorBlend || parallax || material.spxStatic || (material.spxLocal && details) || overlay
+      sectorBlend ||
+        parallax ||
+        material.spxStatic ||
+        material.spxSeam ||
+        (material.spxLocal && details) ||
+        overlay
         ? undefined
         : "layered-terrain",
       normal?.view,

@@ -85,6 +85,9 @@ export type TerrainLayers = {
   nativeLocalBlend?: true;
   // Local SPX uses the same two tangent frames as static SPX, without an atlas fallback.
   spxLocal?: true;
+  // On fully painted edges, UV3 holds the neighbouring chart and the
+  // unused sector weight stores proximity to the shared edge.
+  spxSeam?: true;
   spxStatic?: true;
   maskClamp?: true;
   surfaceNormal?: {

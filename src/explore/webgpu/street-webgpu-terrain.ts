@@ -2,6 +2,7 @@ import { sectorSurfaceShader } from "./street-webgpu-sector-surface";
 import type { TerrainSectorInputs } from "./street-webgpu-sector-views";
 import { streetWebgpuRoadTableShader } from "./street-webgpu-road";
 import { terrainWaterShader } from "./street-webgpu-terrain-water";
+import { terrainSeamShader, terrainSeamStart } from "./street-webgpu-terrain-seams";
 import type { StreetTextureHandle } from "../materials/street-texture-handle";
 import type { Bounds } from "../../map/native-spatial";
 import {
@@ -81,6 +82,7 @@ fn sampleSurfaceNormal(v: Vertex) -> vec2f {
 
 export const streetWebgpuTerrainShader = (separateControl: boolean, sectorDetail = false) => `
 ${terrainWaterShader}
+${terrainSeamShader}
 @group(2) @binding(${streetWebgpuTerrainMaskSamplerBinding}) var terrainMaskSampler: sampler;
 ${
   sectorDetail
@@ -337,6 +339,14 @@ function terrainFragment(batch: boolean, separateControl = false, sectorDetail =
     batch
       ? `terrainArrayDetail(terrainTextureSlot(row,${i + 1}u),uv${i})`
       : `terrainLayerDetail(roadColor${i},uv${i})`;
+  const firstHeight = (i: number) => {
+    const value = `terrainSurfaceChannels(${sample(`roadHeight${i}`, 5 + i, "baseSampler", `uv${i}`)})`;
+    return batch ? value : `terrainSeamHeight(roadHeight${i},${value},chart,proximity[${i}])`;
+  };
+  const colorTap = (i: number) => {
+    const value = `${sample(`roadColor${i}`, 1 + i, "roadSurfaceSampler", `uv${i}`)}.rgb`;
+    return batch ? value : `terrainSeamColor(roadColor${i},${value},chart,shares[${i}])`;
+  };
   const normalDetail = (i: number, lane: string) => {
     const uv = `uv${i}*vec2(road.detailU.${lane},road.detailV.${lane})`;
     return batch
@@ -404,6 +414,7 @@ ${
   let second = road.uvLanes;
   let parallax = road.terrainVertexFlags.w != 0.0;
   let secondaryUv = select(v.layerUvs.xy, v.layerUvs.xy*road.packedHeight.xy+road.packedHeight.zw,parallax || spxStatic);
+  ${batch ? "" : terrainSeamStart}
   var uv0 = mix(uv,secondaryUv,second.x);
   var uv1 = mix(uv,secondaryUv,second.y);
   var uv2 = mix(uv,secondaryUv,second.z);
@@ -417,10 +428,11 @@ ${
   let baseNormal = surfaceNormalOf(v);
   var sectorNormal = baseNormal;
   if (road.flags.z != 0.0) {
-    let h0 = terrainSurfaceChannels(${sample("roadHeight0", 5, "baseSampler", "uv0")});
-    let h1 = terrainSurfaceChannels(${sample("roadHeight1", 6, "baseSampler", "uv1")});
-    let h2 = terrainSurfaceChannels(${sample("roadHeight2", 7, "baseSampler", "uv2")});
-    let h3 = terrainSurfaceChannels(${sample("roadHeight3", 8, "baseSampler", "uv3")});
+    let h0 = ${firstHeight(0)};
+    let h1 = ${firstHeight(1)};
+    let h2 = ${firstHeight(2)};
+    let h3 = ${firstHeight(3)};
+    ${batch ? "" : "shares = vec4f(h0.w,h1.w,h2.w,h3.w);"}
     packedAlpha = vec4(h0.y,h1.y,h2.y,h3.y);
     roughness = vec4f(h0.b,h1.b,h2.b,h3.b);
     let height = vec4(h0.r,h1.r,h2.r,h3.r);
@@ -513,14 +525,24 @@ ${
       // The height read thus includes variation in weights and fade.
       let trialDx = dpdx(trial);
       let trialDy = dpdy(trial);
+      let neighbourRay = turn*rays.zw;
+      let neighbourTrial = terrainChart(fma(neighbourRay,vec2f(center),chart.uv));
       if (depth > 0.) {
-        let shifted = vec4f(
+        var shifted = vec4f(
           spxHeight(roadHeight0,second.x,trial,trialDx,trialDy),
           spxHeight(roadHeight1,second.y,trial,trialDx,trialDy),
           spxHeight(roadHeight2,second.z,trial,trialDx,trialDy),
           spxHeight(roadHeight3,second.w,trial,trialDx,trialDy));
+        ${Array.from(
+          { length: 4 },
+          (_, i) => `if (shares[${i}] > 0.) {
+          let height = terrainSurfaceChannels(terrainNeighbour(roadHeight${i},baseSampler,neighbourTrial));
+          shifted[${i}] = mix(shifted[${i}],height.r,shares[${i}]);
+        }`,
+        ).join("\n        ")}
         let remaining = 1.-spxWeightedSum(weights,shifted);
         let corrected = fma(rays*(-${pxm.spxRefinement}*depth),vec4f(remaining),trial);
+        chart.uv = fma(neighbourRay*(-${pxm.spxRefinement}*depth),vec2f(remaining),neighbourTrial.uv);
         uv0 = spxLayerUv(corrected,second.x);
         uv1 = spxLayerUv(corrected,second.y);
         uv2 = spxLayerUv(corrected,second.z);
@@ -552,10 +574,18 @@ ${
       }
       uv0 += offset; uv1 += offset; uv2 += offset; uv3 += offset;
     }
-    let post0 = terrainSurfaceChannels(textureSample(roadHeight0,baseSampler,uv0));
-    let post1 = terrainSurfaceChannels(textureSample(roadHeight1,baseSampler,uv1));
-    let post2 = terrainSurfaceChannels(textureSample(roadHeight2,baseSampler,uv2));
-    let post3 = terrainSurfaceChannels(textureSample(roadHeight3,baseSampler,uv3));
+    if (road.featureFlags.z != 0.) { chart = terrainChart(chart.uv); }
+    ${Array.from(
+      { length: 4 },
+      (
+        _,
+        i,
+      ) => `var post${i} = terrainSurfaceChannels(textureSample(roadHeight${i},baseSampler,uv${i}));
+    if (shares[${i}] > 0.) {
+      let other = terrainSurfaceChannels(terrainNeighbour(roadHeight${i},baseSampler,chart));
+      post${i} = mix(post${i},other,shares[${i}]);
+    }`,
+    ).join("\n    ")}
     packedAlpha = vec4(post0.g,post1.g,post2.g,post3.g);
     roughness = vec4(post0.b,post1.b,post2.b,post3.b);
     localHeights = vec4(post0.r,post1.r,post2.r,post3.r);
@@ -574,7 +604,7 @@ ${
       const lane = "xyzw"[i];
       const tap = batch
         ? `sampleTerrainTableNormal(terrainTextureSlot(row,${10 + i}u),uv${i},spxFrame || parallax)`
-        : `terrainNormalTap(roadNormal${i},uv${i},spxFrame || parallax)`;
+        : `terrainSeamNormal(roadNormal${i},terrainNormalTap(roadNormal${i},uv${i},spxFrame || parallax),chart,turn,shares[${i}])`;
       return `let rg${i} = select(vec2(0.5),${tap},road.normalAvailability.${lane} != 0.0);
     var n${i} = unpackTerrainNormal(rg${i},road.baseNormalStrength.${lane});`;
     }).join("\n    ")}
@@ -588,9 +618,15 @@ ${
       let fade = clamp(distanceFade*road.detailNormalStrength,vec4(0.0),vec4(1.0));
       ${Array.from({ length: 4 }, (_, i) => {
         const lane = "xyzw"[i];
-        return `let fine${i} = sampleRoadDetail(uv${i}*vec2(road.detailU.${lane},road.detailV.${lane}),
+        return `let repeat${i} = vec2(road.detailU.${lane},road.detailV.${lane});
+      var fine${i} = sampleRoadDetail(uv${i}*repeat${i},
         weights.${lane}, fade.${lane}>0. || (materialDetailReady && distanceFade>0.),
         road.detailLayers.${lane},roadSurfaceSampler);
+      if (shares.${lane}>0. && weights.${lane}>0. && distanceFade>0.) {
+        let across = textureSampleGrad(roadDetail,roadSurfaceSampler,chart.uv*repeat${i},
+          i32(road.detailLayers.${lane}),chart.dx*repeat${i},chart.dy*repeat${i}).rgb;
+        fine${i} = mix(fine${i},vec3f(.5+(across.rg-.5)*turn,across.b),shares.${lane});
+      }
       if (fade.${lane}>0. && weights.${lane}>0.) {
         n${i} = roadNormalDirection(fine${i}.rg,weights.${lane},fade.${lane},(rg${i}*2.-1.)*road.baseNormalStrength.${lane});
       }`;
@@ -701,10 +737,10 @@ ${
     return sceneFragment(shadeSurfaceWithRoom(v,vec4(color,1.0),true,true,resolvedNormal,true,vec4f(0.),false,unresolvedPlant,response));
   }
   let decode = !vertexWeights && !localBlend;
-  let raw0 = ${sample("roadColor0", 1, "roadSurfaceSampler", "uv0")}.rgb;
-  let raw1 = ${sample("roadColor1", 2, "roadSurfaceSampler", "uv1")}.rgb;
-  let raw2 = ${sample("roadColor2", 3, "roadSurfaceSampler", "uv2")}.rgb;
-  let raw3 = ${sample("roadColor3", 4, "roadSurfaceSampler", "uv3")}.rgb;
+  let raw0 = ${colorTap(0)};
+  let raw1 = ${colorTap(1)};
+  let raw2 = ${colorTap(2)};
+  let raw3 = ${colorTap(3)};
   var c0 = select(raw0,linearColor(raw0),decode);
   var c1 = select(raw1,linearColor(raw1),decode);
   var c2 = select(raw2,linearColor(raw2),decode);

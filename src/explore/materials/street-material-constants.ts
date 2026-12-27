@@ -257,6 +257,16 @@ export const terrainAuxiliaryBlend = {
   heightMidpoint: 126 / 255,
   power: 10,
 } as const;
+// Viewer-side overlap for adjacent, fully painted SPX charts. The vertex
+// attribute is inverted so an untouched (zero) byte is outside the overlap.
+export const terrainUvSeam = {
+  uvBucketScale: 2 ** 16,
+  rangeMeters: 1,
+  overlapMeters: 0.045,
+  heightPreference: 3,
+  repeatTolerance: 1 / 1024,
+  maxStretch: 1.25,
+} as const;
 export const sectorBlendedGroundEffect = 0x388f8fb6;
 export const uberGroundEffect = 0x4a579bbf;
 export const dpmUberGroundEffect = 0x61fad45c;

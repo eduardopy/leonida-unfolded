@@ -187,6 +187,7 @@ import {
 } from "./street-drawable-materials";
 import { uvStream, packedVertexColor } from "./street-drawable-vertices";
 import { readSpxUv3Static, spxUv3SharedLayers } from "./street-spx-uv3-static";
+import { prepareTerrainSeams } from "./street-terrain-seams";
 
 export function appendDrawable(
   { metadata, gpu }: Awaited<ReturnType<typeof drawableBlocks>>,
@@ -1078,6 +1079,7 @@ export function appendDrawable(
         if (terrain.sectorReroute) terrain = undefined;
         else terrain.parallax = undefined;
       }
+      let sectorWeights: Uint8Array | undefined;
       if (terrain?.parallax && terrainChannels) {
         const { vertexDescriptor, packedColorBytes, blueByte, nibbleShift, fullWeight } =
           terrainSectorWeightChannel;
@@ -1099,6 +1101,7 @@ export function appendDrawable(
           const coverage = Uint8Array.from({ length: vertexCount }, (_, i) =>
             gpu.getUint8(extra + i * packedColorBytes + terrainParallaxControls.fadeComponent),
           );
+          sectorWeights = auxiliary;
           (appearance.decalBlend ??= []).push({ first: base, values: auxiliary });
           (appearance.decalOpacity ??= []).push({ first: base, values: coverage });
         }
@@ -1848,6 +1851,27 @@ export function appendDrawable(
               // Keep the fifth term in the height normalization. With no
               // routed or painted contribution, its color page is unused.
               terrain.sectorHeightBlend = true;
+              if (
+                terrain.spxLocal &&
+                terrainChannels &&
+                normals &&
+                tintCoordinates &&
+                sectorWeights
+              ) {
+                prepareTerrainSeams(terrain, {
+                  vertices,
+                  base,
+                  indices,
+                  first,
+                  normals,
+                  primary: appearance.uv,
+                  uvStart,
+                  secondary: terrainChannels.coordinates,
+                  weights: terrainChannels.weights,
+                  third: tintCoordinates,
+                  sectorWeights,
+                });
+              }
             } else {
               terrain.sectorBlendPage = page.control.id;
               (appearance.dynamic ??= []).push(page);

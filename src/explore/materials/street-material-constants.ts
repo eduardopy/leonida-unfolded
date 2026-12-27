@@ -196,6 +196,13 @@ export const terrainParallaxControls = {
   controlSlot: 3,
   maxSteps: 15,
   marchLimit: 35,
+  // PXM disperses the sample levels within each pixel. The extra term
+  // changes the spacing only, never the integer number of steps.
+  phaseOffset: 3,
+  phaseStride: 5.588237762451172,
+  ditherDepthScale: 0.06666666269302368,
+  spatialDither: 1,
+  temporalDither: 2,
   baseSteps: 8,
   uvStepReduction: 7,
   layerWeightScale: 0.02,

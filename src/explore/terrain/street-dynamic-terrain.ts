@@ -1,3 +1,4 @@
+import { planSectorSurface, writeSectorSurface } from "./street-sector-surface";
 import type { AcquireTerrainShade } from "./street-terrain-scheduler";
 import type { StreetPipelineTrace } from "../inspection/street-pipeline-trace";
 import { streetTextureCacheVersions } from "../assets/street-cache-versions";
@@ -1038,6 +1039,30 @@ function shapeSectorWeights(
     return surfaceGain;
 }
 
+function sampleSectorTint(
+  tintMap: Image,
+  correctionMap: Image,
+  u: number,
+  v: number,
+  tint: number[],
+  correction: number[],
+  transfer: typeof linear,
+) {
+  clearTerrainSample(tint);
+  clearTerrainSample(correction);
+  addColor(tintMap, u * (508 / 512) + 2 / 512, v * (508 / 512) + 2 / 512, 1, tint, transfer);
+  // Both page inputs have sRGB views. The writer also applies a
+  // transfer to correction after the texture sample.
+  addColor(
+    correctionMap,
+    u * (504 / 512) + 4 / 512,
+    v * (504 / 512) + 4 / 512,
+    1,
+    correction,
+    transfer,
+  );
+  for (let c = 0; c < 3; c++) correction[c] = toLinear(correction[c]);
+}
 function resolveSectorMaterials(
   sector: SectorInputs["sector"],
   layers: Awaited<ReturnType<typeof readSectorLayers>>,
@@ -1073,27 +1098,15 @@ function resolveSectorMaterials(
       continue;
     }
     if (!sampledTint) {
-      clearTerrainSample(tint);
-      clearTerrainSample(correction);
-      addColor(
+      sampleSectorTint(
         tintMap,
-        u * (508 / 512) + 2 / 512,
-        v * (508 / 512) + 2 / 512,
-        1,
-        tint,
-        layers.authoredPage ? linear : unorm,
-      );
-      // Both page inputs have sRGB views. The writer also applies a
-      // transfer to correction after the texture sample.
-      addColor(
         correctionMap,
-        u * (504 / 512) + 4 / 512,
-        v * (504 / 512) + 4 / 512,
-        1,
+        u,
+        v,
+        tint,
         correction,
         layers.authoredPage ? linear : unorm,
       );
-      for (let c = 0; c < 3; c++) correction[c] = toLinear(correction[c]);
       sampledTint = true;
     }
     const { tintAmount, tintGain, correctionAmount, correctionGain } = row.tint;
@@ -1181,7 +1194,9 @@ async function bakeSectorTerrainPage(
   const layers = await readSectorLayers(
     inputs,
     new Set([...needed, ...adjacent]),
-    source.blend ? undefined : [(right - left) / (width * 512), (top - bottom) / (height * 512)],
+    // Use the same footprint and sRGB tint sampling on both sides of a
+    // boundary. The blend page also needs the original normal field.
+    [(right - left) / (width * 512), (top - bottom) / (height * 512)],
   ).finally(endLayerWait);
   if (
     [...needed].some((id) => !layers.material.has(id)) ||
@@ -1244,7 +1259,7 @@ export function shadeSectorTerrainPage({
   const readFootprintTap = sectorFootprintTap(index, weightMap, scratch);
   const { ids, weights, native, normal } = scratch;
   const rgba = new Uint8ClampedArray(width * height * 4),
-    detailNormal = source.blend ? undefined : new Uint8Array(width * height * 2);
+    detailNormal = new Uint8Array(width * height * 2);
   for (let row = 0, p = 0; row < height; row++)
     for (let col = 0; col < width; col++, p++) {
       const east = u[col];
@@ -1298,10 +1313,9 @@ export function shadeSectorTerrainPage({
       }
       for (let i = 0; i < 3; i++) rgba[p * 4 + i] = display(native[i]);
       rgba[p * 4 + 3] = Math.round(height * 255);
-      if (detailNormal)
-        for (let i = 0; i < 2; i++) detailNormal[p * 2 + i] = Math.round(unit(normal[i]) * 255);
+      for (let i = 0; i < 2; i++) detailNormal[p * 2 + i] = Math.round(unit(normal[i]) * 255);
     }
-  const sectorRelief = source.blend ? undefined : bakeSectorRelief(source, inputs, layers, needed);
+  const sectorRelief = bakeSectorRelief(source, inputs, layers, needed);
   return { width, height, rgba, detailNormal, sectorRelief };
 }
 
@@ -1311,17 +1325,27 @@ function bakeSectorRelief(
   layers: Awaited<ReturnType<typeof readSectorLayers>>,
   needed: ReadonlySet<number>,
 ): StreetSectorReliefImage | undefined {
+  if (!needed.size) return;
+  const surface = planSectorSurface(source, sector, needed);
   const rows = [...needed].flatMap((id) => {
     const relief = sector.rows[id]?.relief;
-    return relief ? [{ id, ...relief }] : [];
+    // Rows with no detail slice still supply colour, normal and height.
+    if (!relief && !surface) return [];
+    return [
+      { id, ...(relief ?? { slice: -1, scaleX: 1, scaleY: 1, strength: 0, colorStrength: 0 }) },
+    ];
   });
   const { mapSide, tableRowTexels, maximumRows } = streetSectorRelief;
   if (!rows.length || rows.length > maximumRows) return;
-  const slices = [...new Set(rows.map((row) => row.slice))].sort((a, b) => a - b);
+  const slices = [...new Set(rows.map((row) => row.slice).filter((slice) => slice >= 0))].sort(
+    (a, b) => a - b,
+  );
   const rowSlots = new Map(rows.map(({ id }, i) => [id, i + 1]));
   const mapByteLength = mapSide * mapSide * 4;
   const tableStart = mapByteLength * 2;
-  const height = 2 * mapSide + Math.ceil(((rows.length + 1) * tableRowTexels) / mapSide);
+  const height =
+    2 * mapSide +
+    Math.ceil(((rows.length + 1) * tableRowTexels + (surface?.texels ?? 0)) / mapSide);
   const rgba = new Uint8ClampedArray(mapSide * height * 4);
   const table = new DataView(rgba.buffer, tableStart);
   for (const [i, row] of rows.entries()) {
@@ -1350,7 +1374,25 @@ function bakeSectorRelief(
       }
     }
   }
-  return { width: mapSide, height, rgba, origin: [x, y], slices };
+  if (surface) {
+    const { tintMap, correctionMap } = layers;
+    writeSectorSurface(
+      table,
+      surface,
+      rows.map((row) => row.id),
+      { index, weightMap, sector },
+      exponent,
+      (u, v, dest, offset) => {
+        if (!tintMap || !correctionMap) return;
+        sampleSectorTint(tintMap, correctionMap, u, v, scratch.tint, scratch.correction, linear);
+        for (let c = 0; c < 3; c++) {
+          dest[offset + c] = display(scratch.tint[c]);
+          dest[offset + 4 + c] = display(scratch.correction[c]);
+        }
+      },
+    );
+  }
+  return { width: mapSide, height, rgba, origin: [x, y], slices, surface: surface?.maps };
 }
 
 export async function bakeDynamicTerrain(

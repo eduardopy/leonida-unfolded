@@ -317,6 +317,15 @@ export function terrainLayers(
     effect === spxUV3LandscapeEffect ||
     (effect === projectedRoadEffect && hasGroundAtlas && clampedPrimaryTint);
   const channels = vec(dpm.sectorReroute);
+  const binaryRouting = channels.every((value) => value === 0 || value === 1);
+  // A routed colour lane still supplies the height for its local layer.
+  // Only the clamped terrain layout has a shared page for the result.
+  const routedSpx =
+    spx &&
+    clampedPrimaryTint &&
+    hasGroundAtlas &&
+    binaryRouting &&
+    channels.some((value) => value !== 0);
   // A local four-layer cell between projected spans may also repeat
   // both maps on UV3. Keep sector composition for any rerouted weight.
   const localRepeatTint =
@@ -348,7 +357,7 @@ export function terrainLayers(
     !vertexWeights &&
     maskUV === dpm.tertiaryUv &&
     selectors.every((value) => value === dpm.primaryUv) &&
-    channels.every((value) => value === 0);
+    binaryRouting;
   // The uber pass can carry the same UV3 controls on a terrain cell.
   // Even past the displacement range it selects two signed tangent frames
   // and reads both tints from the PXM layout.
@@ -377,8 +386,9 @@ export function terrainLayers(
     return;
   if (
     !pxm &&
+    !routedSpx &&
     channels.some((value) => value !== 0) &&
-    (!mixedProjected || channels.some((value) => value !== 0 && value !== 1))
+    (!mixedProjected || !binaryRouting)
   )
     return;
   const primary = vec(dpm.primaryTransform);
@@ -451,7 +461,7 @@ export function terrainLayers(
     [vertexFirst, tintAlpha, vertexAlpha].every((value) => value === 0 || value === 1);
   if (spx) {
     if (!nativeUV3Blend) return;
-    if (vec(spxUv3StaticLayout.sectorTintAmount).every((value) => value === 0)) {
+    if (!routedSpx && vec(spxUv3StaticLayout.sectorTintAmount).every((value) => value === 0)) {
       // A zero sector tint can still leave active, alpha-masked vertex tint.
       // The road pass handles a uniform tint and parallax. Keep that route
       // unless a contributing primary layer needs its own vertex multiplier.
@@ -761,6 +771,7 @@ export function terrainLayers(
       depthScale.some((value) => value > 0)
     )
       parallax = { control: terrainParallaxControlPrefix + control, center, depthScale };
+    if (routedSpx && !parallax) return;
   } else if (pxm) {
     const control = colorBinding(data, material, pxmControls.controlSlot);
     const center = vec(pxmControls.center),
@@ -770,8 +781,9 @@ export function terrainLayers(
       !control ||
       // PXM shifts the tint controls one vector earlier. An untinted layer
       // still has valid height, color and vertex blending inputs.
+      systemReference(data, buffers + 8, 0x1ac) !== constants ||
       (!tint && tintField(dpm.tintAmount).some((weight) => weight !== 0)) ||
-      !vertexTint ||
+      (!vertexTint && tintField(0x180).some((amount) => amount !== 0)) ||
       ![...center, ...depthScale].every(Number.isFinite)
     )
       return;
@@ -786,7 +798,7 @@ export function terrainLayers(
     textures,
     primary: dpmFields?.primary ?? (vertexWeights ? [128, 128, 0, 0] : primary),
     secondaryTransform: dpmFields?.secondary,
-    sectorReroute: pxm ? dpmFields?.reroute : undefined,
+    sectorReroute: pxm ? dpmFields?.reroute : routedSpx ? channels : undefined,
     parallax,
     heightGain,
     heightBias,

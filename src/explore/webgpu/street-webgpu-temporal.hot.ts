@@ -1,6 +1,20 @@
 import { streetNearPlane } from "../world/street-grid";
-import { streetWebgpuTemporal as settings } from "./street-webgpu-constants";
+import {
+  streetWebgpuFrameQuality as quality,
+  streetWebgpuTemporal as settings,
+} from "./street-webgpu-constants";
 import { TemporalResources, temporalUniformFloats } from "./street-webgpu-temporal";
+
+// The scene can retain its frame uniform across views. Replace both the
+// enable bit and the sample, including when switching back to spatial AA.
+export function withTerrainTemporalSample(flags: number, sample?: number) {
+  const mask = quality.temporalSampleMask;
+  const shift = quality.temporalSampleShift;
+  const cleared = flags & ~(quality.temporalEnabled | (mask << shift));
+  return sample === undefined
+    ? cleared
+    : cleared | quality.temporalEnabled | ((sample & mask) << shift);
+}
 
 export class TemporalCamera {
   readonly data = new Float32Array(temporalUniformFloats);
@@ -40,13 +54,15 @@ export class TemporalCamera {
     data[35] = scale - 1;
     data[36] = Math.min(settings.historyWeight, this.samples / (1 + this.samples));
     data[37] = nearPlane;
-    const [x, y] = settings.offsets[this.samples++ % settings.offsets.length];
+    const sample = this.samples++ % settings.offsets.length;
+    const [x, y] = settings.offsets[sample];
     data[38] = x / settings.unitsPerPixel;
     data[39] = y / settings.unitsPerPixel;
     for (let i = 0; i < 16; i += 4) {
       frame[i] += (2 * data[38] * frame[i + 3]) / width;
       frame[i + 1] -= (2 * data[39] * frame[i + 3]) / height;
     }
+    return sample;
   }
 }
 

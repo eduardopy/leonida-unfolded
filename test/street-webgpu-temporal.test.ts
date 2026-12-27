@@ -1,6 +1,12 @@
 import { expect, test } from "bun:test";
-import { TemporalCamera } from "../src/explore/webgpu/street-webgpu-temporal.hot";
-import { streetWebgpuTemporal } from "../src/explore/webgpu/street-webgpu-constants";
+import {
+  TemporalCamera,
+  withTerrainTemporalSample,
+} from "../src/explore/webgpu/street-webgpu-temporal.hot";
+import {
+  streetWebgpuTemporal,
+  streetWebgpuFrameQuality as quality,
+} from "../src/explore/webgpu/street-webgpu-constants";
 import { streetFarPlane, streetNearPlane } from "../src/explore/world/street-grid";
 
 function sample(camera: TemporalCamera, origin = 0, eye = 0, forward = 1) {
@@ -72,5 +78,42 @@ test("changing near clip discards old depth history once, even at a stationary c
     expect(camera.data[37]).toBe(Math.fround(near));
     const depth = Math.fround(near / 0.09 - near / streetFarPlane);
     expect(camera.data[37] / (camera.data[35] + depth)).toBeCloseTo(0.09, 6);
+  }
+});
+
+test("terrain dithering follows the jitter sample, wraps, and restarts after a cut", () => {
+  const camera = new TemporalCamera();
+  const frame = new Float32Array(20);
+  const sample = (eye = 0) => {
+    frame.fill(0);
+    frame[0] = frame[5] = frame[11] = 1;
+    frame[16] = eye;
+    return camera.prepare(frame, [0, 0, 0], 1.001, 1280, 720);
+  };
+  for (let i = 0; i < streetWebgpuTemporal.offsets.length * 2; i++) {
+    const phase = sample();
+    expect(phase).toBe(i % streetWebgpuTemporal.offsets.length);
+    const offset = streetWebgpuTemporal.offsets[phase];
+    expect(camera.data[38]).toBe(offset[0] / streetWebgpuTemporal.unitsPerPixel);
+    expect(camera.data[39]).toBe(offset[1] / streetWebgpuTemporal.unitsPerPixel);
+  }
+  expect(sample()).toBe(0);
+  expect(sample()).toBe(1);
+  expect(sample(streetWebgpuTemporal.cutMeters + 1)).toBe(0);
+});
+
+test("a retained view replaces its terrain phase without changing coverage, contact or mask controls", () => {
+  const fixed = quality.foliageCoverage | quality.softContact | quality.depthContact;
+  expect(fixed & quality.terrainBypassControl).toBe(0);
+  for (const view of [fixed, fixed | quality.terrainBypassControl]) {
+    let flags = view;
+    for (let i = quality.temporalSampleMask; i >= 0; --i) {
+      flags = withTerrainTemporalSample(flags, i);
+      expect(flags & quality.temporalEnabled).toBeTruthy();
+      expect((flags >>> quality.temporalSampleShift) & quality.temporalSampleMask).toBe(i);
+      expect(withTerrainTemporalSample(flags)).toBe(view);
+    }
+    expect(withTerrainTemporalSample(view, 0)).not.toBe(view);
+    expect(withTerrainTemporalSample(view, quality.temporalSampleMask + 1)).toBe(flags);
   }
 });

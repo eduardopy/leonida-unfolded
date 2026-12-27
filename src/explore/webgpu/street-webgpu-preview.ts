@@ -450,6 +450,7 @@ export class StreetWebgpuPreview {
       surfaceSampler: GPUSampler;
       terrainNormal?: GPUTextureView;
       controlView?: GPUTextureView;
+      sectorViews?: readonly GPUTextureView[];
       terrainLodDiffuse?: { primary: GpuDiffuse; secondary: GpuDiffuse };
       terrain?: {
         inputs: StreetWebgpuTerrainInputs;
@@ -535,6 +536,7 @@ export class StreetWebgpuPreview {
     readonly roadLayout: GPUBindGroupLayout,
     readonly supportsTerrainSurfaceNormal: boolean,
     readonly supportsTerrainParallaxDetail: boolean,
+    readonly supportsSectorBlendDetail: boolean,
     readonly roomPipelines: SurfacePipelines,
     readonly roomLayout: GPUBindGroupLayout,
     readonly mipPipelines: ReadonlyMap<GPUTextureFormat, GPURenderPipeline>,

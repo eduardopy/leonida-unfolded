@@ -320,6 +320,7 @@ export const streetWebgpuFrameHot: StreetWebgpuFrameHotMethods & ThisType<Street
     const quality = streetWebgpuFrameQuality;
     uniform[quality.word] =
       (this.usesFoliageCoverage ? quality.foliageCoverage : 0) |
+      (rendererReview.terrainBypassControl ? quality.terrainBypassControl : 0) |
       (this.quality.shadowDetail === "soft-contact" ? quality.softContact : 0) |
       (this.quality.shadowDetail === "depth-contact" ? quality.depthContact : 0);
     uniform[quality.directFoliageRaysWord] = this.foliageRaySampleApplied

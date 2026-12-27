@@ -1,3 +1,4 @@
+import { withTerrainTemporalSample } from "./street-webgpu-temporal.hot";
 import { streetSceneAttachments } from "./street-webgpu-scene-attachments.hot";
 import { streetGpuTrace, streetRendererTrace } from "../inspection/street-pipeline-trace";
 import { rendererReview } from "../inspection/street-renderer-review";
@@ -12,6 +13,7 @@ import type { StreetOceanWaves } from "../water/street-ocean-waves";
 import type { StreetInteriorProjection } from "../world/street-interior-projection.hot";
 import { streetSelectionCoversTurn } from "../world/street-world-preparation.hot";
 import {
+  streetWebgpuFrameQuality,
   streetWebgpuFramePacing as pacing,
   streetWebgpuDepthClear,
   streetWebgpuFrameSkyIrradianceWord,
@@ -176,10 +178,11 @@ export function streetColorTarget(
   const requested = p.quality.antialiasing ?? "off";
   const mode = p.inspection?.active && requested === "temporal" ? "high" : requested;
   let color = destination;
+  let temporalSample: number | undefined;
   if (mode !== "off") {
     color = p.antialiasingPass.target(width, height);
     const temporal = p.antialiasingPass.setTemporal(mode === "temporal", p.depth!);
-    temporal?.camera.prepare(
+    temporalSample = temporal?.camera.prepare(
       p.frameUniform,
       p.worldOrigin,
       streetCameraClipDepths(camera).scale,
@@ -189,6 +192,8 @@ export function streetColorTarget(
     );
     p.antialiasingFrame = { destination, mode };
   } else p.antialiasingPass?.releaseTarget();
+  const word = streetWebgpuFrameQuality.word;
+  p.frameUniform[word] = withTerrainTemporalSample(p.frameUniform[word], temporalSample);
   p.cameraUpdates.write(p.device.queue, p.camera, p.frameUniform);
   return color;
 }

@@ -1,3 +1,4 @@
+import { sectorSurface } from "../src/explore/terrain/street-sector-surface";
 import type { Placement } from "../src/explore/assets/street-placement";
 import assert from "node:assert/strict";
 import { test } from "bun:test";
@@ -18,6 +19,7 @@ import {
 import {
   terrainTexturePrefix,
   detailAtlasSlicePrefix,
+  streetSectorRelief,
   terrainWeightPrefix,
   terrainRgbWeightPrefix,
 } from "../src/explore/terrain/street-terrain-material";
@@ -27,6 +29,7 @@ import { hasTerrainSectorWeight } from "../src/explore/assets/street-drawable-ve
 import {
   dpmTerrainControls,
   parallaxUv3GroundEffect,
+  projectedRoadEffect,
   uberGroundEffect,
   spxUv3StaticLayout,
   terrainParallaxControls,
@@ -353,17 +356,21 @@ test("a composed sector page preserves the local lane at zero auxiliary weight a
   const sectorColor = pixel(0, 0, 255, 255);
   const sectorNormal = pixel(50, 200, 0, 255);
   let sectorAvailable = true;
+  let tinted = false;
+  const sharedTint = pixel(96, 128, 160, 255);
   let surfaceGain = 1;
   const input = async (key: string) =>
     key.endsWith(":sector")
       ? sectorAvailable
         ? sectorColor
         : null
-      : key.includes(":height:")
-        ? packed
-        : key.includes(":normal:")
-          ? sectorNormal
-          : local;
+      : key.includes(":tint:")
+        ? sharedTint
+        : key.includes(":height:")
+          ? packed
+          : key.includes(":normal:")
+            ? sectorNormal
+            : local;
   const cache = new (class extends DynamicTerrainSectorCache {
     override async read() {
       return {
@@ -382,11 +389,15 @@ test("a composed sector page preserves the local lane at zero auxiliary weight a
               gain: 1,
               bias: 0,
               strength: 1,
-              tint: undefined,
+              tint: tinted
+                ? { tintGain: 1, tintAmount: 1, correctionAmount: 0, correctionGain: 1 }
+                : undefined,
               normalGain: 1,
               pageAlphaGain: 1,
               surfaceGain,
-              relief: undefined,
+              relief: tinted
+                ? { slice: 2, scaleX: 2, scaleY: 4, strength: 0.5, colorStrength: 0.25 }
+                : undefined,
               color: "sector",
               normal: "sector-normal",
               height: "sector-height",
@@ -446,7 +457,7 @@ test("a composed sector page preserves the local lane at zero auxiliary weight a
   const blend = await bakeDynamicTerrain(blendSource, input, async () => undefined, cache);
   assert(blend);
   assert.deepEqual(Array.from(blend.rgba.slice(0, 4)), [0, 0, 255, 128]);
-  assert.equal(blend.detailNormal, undefined);
+  assert.deepEqual(Array.from(blend.detailNormal!.slice(0, 4)), [50, 200, 50, 200]);
   // The dominant layer retains its authored gain for blending alpha.
   surfaceGain = 0.25;
   packed.rgba[3] = 192;
@@ -459,6 +470,41 @@ test("a composed sector page preserves the local lane at zero auxiliary weight a
   assert(close?.detailNormal);
   assert.deepEqual(Array.from(close.rgba.slice(0, 4)), [0, 0, 255, 255]);
   assert.deepEqual(Array.from(close.detailNormal.slice(0, 4)), [50, 200, 50, 200]);
+  // Adjacent local and mixed pages share the same sRGB tint, tangent
+  // normal and relief table. The blend page still carries its own height.
+  tinted = true;
+  const nearby = await bakeDynamicTerrain(closeSource, input, async () => undefined, cache);
+  const mixed = await bakeDynamicTerrain(blendSource, input, async () => undefined, cache);
+  assert(nearby && mixed && mixed.sectorRelief && nearby.sectorRelief);
+  assert.deepEqual(mixed.rgba.slice(0, 3), nearby.rgba.slice(0, 3));
+  assert(mixed.rgba[0] > 0);
+  assert.equal(mixed.rgba[3], 143);
+  assert.deepEqual(mixed.detailNormal?.slice(0, 2), nearby.detailNormal?.slice(0, 2));
+  assert.deepEqual(mixed.sectorRelief.slices, [2]);
+  assert.deepEqual(mixed.sectorRelief.surface, nearby.sectorRelief.surface);
+  const { mapSide, tableRowTexels } = streetSectorRelief;
+  assert.equal(tableRowTexels, sectorSurface.row.surfaceGain + 1);
+  // The two footprints differ in size. Compare row data and the common
+  // southwest sample, including its interpolated sRGB tint.
+  const controls = (image: typeof mixed.sectorRelief) => {
+    const at = 2 * mapSide * mapSide * 4;
+    const fields = new DataView(image.rgba.buffer, at);
+    const read = (i: number) => fields.getFloat32(4 * i, true);
+    const { header, row, weightSide, samplesPerPoint } = sectorSurface;
+    const col = 0 - read(header.u);
+    const line = weightSide - 1 - read(header.v);
+    assert(col >= 0 && line >= 0 && col < read(header.width) && line < read(header.height));
+    const sample =
+      at + 4 * (read(header.start) + samplesPerPoint * (line * read(header.width) + col));
+    return {
+      gain: read(tableRowTexels + row.surfaceGain),
+      values: Array.from(image.rgba.slice(sample, sample + 11)),
+    };
+  };
+  const common = controls(mixed.sectorRelief);
+  assert.deepEqual(common, controls(nearby.sectorRelief));
+  assert.equal(common.gain, 0.25);
+  assert.deepEqual(common.values, [1, 1, 1, 1, 255, 0, 0, 0, 96, 128, 160]);
   sectorAvailable = false;
   assert.equal(await bake(), null);
 });
@@ -614,6 +660,47 @@ test("surface normal sampling stays independent of the layer UVs, tint and heigh
   vector(controls.transform, [Number.NaN, 1, 0, 0]);
   assert.equal(read()?.surfaceNormal, undefined);
   assert.ok(read()?.parallax);
+});
+
+test("a routed SPX colour keeps its local height and secondary UV", () => {
+  const { read, vector } = pxmFixture(projectedRoadEffect, true);
+  const controls = spxUv3StaticLayout;
+  vector(controls.secondaryTransform, [1, 1, 0, 0]);
+  vector(controls.maskAndTintUv, [3, 0, 1, 1]);
+  vector(controls.displacementRefine, [1, 1, 1, 0.5]);
+  vector(controls.sectorReroute, [1, 0, 0, 1]);
+  const layer = read();
+  assert.ok(layer?.spxLocal && layer.parallax && layer.nativeLocalBlend);
+  assert.deepEqual(layer.sectorReroute, [1, 0, 0, 1]);
+  assert.deepEqual(layer.layerUV, [0, 0, 1, 0]);
+  assert.equal(layer.textures.length, 9);
+  assert.equal(layer.maskUV, 3);
+  vector(controls.sectorReroute, [0, 0.25, 0, 0]);
+  assert.equal(read(), undefined);
+  vector(controls.sectorReroute, [1, 0, 0, 0]);
+  vector(controls.displacementRefine, [0, 0, 0, 0]);
+  assert.equal(read(), undefined);
+});
+
+test("fixed primary PXM can route layers to the sector without a vertex tint", () => {
+  const { read, vector } = pxmFixture(fixedUVLandscapeEffect, true);
+  const controls = spxUv3StaticLayout;
+  vector(controls.layerFrame, [1, 1, 1, 1]);
+  vector(controls.maskAndTintUv, [3, 0, 1, 1]);
+  vector(controls.sectorReroute, [1, 0, 0, 1]);
+  vector(controls.vertexTintAmount, [0, 0, 0, 0]);
+  vector(controls.sectorTintAmount, [0.5, 0, 1, 1]);
+  vector(controls.sectorTintScale, [1, 1, 1, 1]);
+  const layer = read();
+  assert.ok(layer?.parallax?.fixedPrimary && layer.tint);
+  assert.equal(layer.vertexTint, undefined);
+  assert.deepEqual(layer.layerUV, [0, 0, 0, 0]);
+  assert.deepEqual(layer.sectorReroute, [1, 0, 0, 1]);
+  vector(controls.vertexTintAmount, [0, 0, NaN, 0]);
+  assert.equal(read(), undefined);
+  vector(controls.vertexTintAmount, [0, 0, 0, 0]);
+  vector(controls.sectorReroute, [0, 1.1, 0, 0]);
+  assert.equal(read(), undefined);
 });
 
 test("fixed primary terrain samples the second UV in its original normal frame", () => {

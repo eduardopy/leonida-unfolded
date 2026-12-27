@@ -62,7 +62,13 @@ export function fullTerrainSectorProjection(
   if (constants < 0 || auxiliary === undefined) return false;
   const rerouteWeightsOffset = 0x30;
   const projectionOffset = 0x70;
-  const topProjection = [1, 0, 1, 2];
+  // With full auxiliary coverage both UV1 mask samplers produce
+  // the same top projection. No local mask contributes to the output.
+  const maskSampling = data.getFloat32(
+    constants + projectionOffset + Float32Array.BYTES_PER_ELEMENT,
+    true,
+  );
+  const topProjection = [1, maskSampling === 1 ? 1 : 0, 1, 2];
   if (
     topProjection.some((value, i) => {
       const offset = i * Float32Array.BYTES_PER_ELEMENT;

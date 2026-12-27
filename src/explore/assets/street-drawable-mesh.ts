@@ -1072,14 +1072,12 @@ export function appendDrawable(
       }
       if (terrain?.vertexBlend && (!terrainChannels || (terrain.maskUV === 3 && !tintCoordinates)))
         terrain = undefined;
-      // Only displace a local SPX surface. The projected fallback for a
-      // painted fifth layer has its own UVs, without a local control map.
-      if (
-        terrain?.spxLocal &&
-        terrain.parallax &&
-        (!normals || hasTerrainSectorWeight(gpu, v, vertexCount))
-      )
-        terrain.parallax = undefined;
+      // The sector can share the local height blend on SPX and PXM.
+      // The displacement still needs a valid tangent frame.
+      if (terrain?.spxLocal && terrain.parallax && !normals) {
+        if (terrain.sectorReroute) terrain = undefined;
+        else terrain.parallax = undefined;
+      }
       if (terrain?.parallax && terrainChannels) {
         const { vertexDescriptor, packedColorBytes, blueByte, nibbleShift, fullWeight } =
           terrainSectorWeightChannel;
@@ -1087,10 +1085,9 @@ export function appendDrawable(
         if (
           (!localPxm && !terrain.spxLocal && !terrain.parallax.fixedPrimary) ||
           extra === undefined ||
-          packedVertexColor(gpu, v, vertexCount, 4) === undefined ||
-          (terrain.parallax.fixedPrimary && hasTerrainSectorWeight(gpu, v, vertexCount))
+          packedVertexColor(gpu, v, vertexCount, 4) === undefined
         ) {
-          if (terrain.spxLocal) terrain.parallax = undefined;
+          if (terrain.spxLocal && !terrain.sectorReroute) terrain.parallax = undefined;
           else terrain = undefined;
         } else {
           const auxiliary = Uint8Array.from(
@@ -1686,7 +1683,7 @@ export function appendDrawable(
         } else {
           terrain.normals = undefined;
           terrain.surfaceNormal = undefined;
-          if (terrain.spxLocal) terrain.parallax = undefined;
+          if (terrain.spxLocal && !terrain.sectorReroute) terrain.parallax = undefined;
           else if (terrain.parallax) terrain = undefined;
         }
       }
@@ -1847,10 +1844,7 @@ export function appendDrawable(
                 );
           if (page) {
             terrain.parallax.origin = page.control.sector.origin;
-            if (
-              terrain.parallax.fixedPrimary ||
-              !hasTerrainSectorWeight(gpu, v, vertexCount, terrain.sectorReroute)
-            ) {
+            if (!hasTerrainSectorWeight(gpu, v, vertexCount, terrain.sectorReroute)) {
               // Keep the fifth term in the height normalization. With no
               // routed or painted contribution, its color page is unused.
               terrain.sectorHeightBlend = true;
@@ -1858,7 +1852,7 @@ export function appendDrawable(
               terrain.sectorBlendPage = page.control.id;
               (appearance.dynamic ??= []).push(page);
             }
-          } else if (terrain.spxLocal) terrain.parallax = undefined;
+          } else if (terrain.spxLocal && !terrain.sectorReroute) terrain.parallax = undefined;
           else terrain = undefined;
         }
         if (

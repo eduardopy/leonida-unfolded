@@ -116,6 +116,7 @@ export const shader = (
   terrainLipShadows = false,
   terrainSurfaceNormals = false,
   terrainParallaxDetail = false,
+  sectorBlendDetail = false,
 ) => `
 ${bindless ? `enable ${streetWebgpuBindless.wgslExtension};` : ""}
 ${foliageCoverage ? streetFoliageCoverageShader : ""}
@@ -1088,7 +1089,7 @@ fn propNormal(v: Vertex, front: bool) -> vec3<f32> {
 ${streetWebgpuInstancePaletteShader}
 ${streetWebgpuRoadShader}
 ${terrainSurfaceNormalShader(terrainSurfaceNormals)}
-${streetWebgpuTerrainShader(terrainParallaxDetail)}
+${streetWebgpuTerrainShader(terrainParallaxDetail, sectorBlendDetail)}
 ${streetWebgpuSurfaceLayersShader}
 ${streetWebgpuRoomShader}
 `;

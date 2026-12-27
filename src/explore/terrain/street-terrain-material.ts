@@ -41,11 +41,12 @@ export function terrainChannels({ width, height, rgba }: Image, channel: 0 | 2):
 export type StreetSectorReliefImage = Image & {
   origin: readonly [number, number];
   slices: number[];
+  surface?: { normals: string[]; colors: string[]; heights: string[] };
 };
 
 export const streetSectorRelief = {
   mapSide: 128,
-  tableRowTexels: 5,
+  tableRowTexels: 22,
   maximumRows: 255,
   atlasSlices: 32,
   planarSelector: 1,

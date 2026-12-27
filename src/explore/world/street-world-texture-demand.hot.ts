@@ -495,9 +495,26 @@ export const streetWorldTextureDemandHot: StreetWorldTextureDemandHotMethods &
       const page = this.textures.get(id);
       const relief = page && this.sectorReliefs.get(page);
       if (!relief || relief.atlasIds.some((atlasId) => this.terrainMissing.has(atlasId))) continue;
-      for (const atlasId of relief.atlasIds) {
-        wanted.add(atlasId);
-        nativeSurfaceSources?.add(atlasId);
+      const demand = (keys: readonly string[]) => {
+        for (const key of keys) {
+          wanted.add(key);
+          nativeSurfaceSources?.add(key);
+        }
+      };
+      demand(relief.atlasIds);
+      const maps = relief.image.surface;
+      if (
+        maps &&
+        this.webgpuPreview?.supportsSectorBlendDetail &&
+        ![maps.colors, maps.heights, maps.normals].some((group) =>
+          group.some((key) => this.terrainMissing.has(key)),
+        )
+      ) {
+        // A partial group cannot be sampled. Keep the baked page and
+        // fine atlas available without requesting the other groups.
+        demand(maps.colors);
+        demand(maps.heights);
+        demand(maps.normals);
       }
     }
     for (const key of waterCoverage) nativeSurfaceSources?.add(key);

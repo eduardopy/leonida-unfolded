@@ -20,6 +20,8 @@ export const rendererReview = {
   // Keep the usual scheduling and scene retention for this lighting comparison.
   groundCones: params?.get("groundCones") === "1",
   groundContacts: params?.get("groundContacts") !== "0",
+  // Bypass the red control map for this view. The distance fade remains active.
+  terrainBypassControl: params?.get("terrainBypassControl") === "1",
   opaque: options.includes("opaque"),
   shadows: options.includes("shadows"),
   shadowSelection: !options.includes("noShadowSelection"),

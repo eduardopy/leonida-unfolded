@@ -21,7 +21,7 @@ import {
 import type { StreetChunk, StreetRoomMaterial } from "../assets/street-mesh";
 import type { TerrainLodDiffuse } from "../assets/street-mesh-types";
 import { copyTerrainArrayLayer } from "./street-webgpu-terrain-batch.hot";
-import type { StreetSectorReliefImage } from "../terrain/street-terrain-material";
+import { sectorViews, type TerrainSectorInputs } from "./street-webgpu-sector-views";
 import {
   streetWebgpuCanopyResidency,
   streetWebgpuCoarseProps,
@@ -39,6 +39,7 @@ import {
   streetWebgpuRoadTextureBindings,
   streetWebgpuTerrainNormalBinding,
   streetWebgpuTerrainParallaxControlBinding,
+  streetWebgpuSectorBlendBindings,
   streetWebgpuTerrainNormalSamplerBinding,
   streetWebgpuStaticDirtTextureSlot,
   streetWebgpuTerrainMaterialFloats,
@@ -93,11 +94,7 @@ export interface StreetWebgpuLayeredPassHotMethods {
     color: StreetTextureHandle,
     bounds: Bounds,
     normal: StreetTextureHandle,
-    relief?: {
-      image: StreetSectorReliefImage;
-      packed: StreetTextureHandle;
-      atlas: StreetTextureHandle[];
-    },
+    relief?: TerrainSectorInputs,
   ): boolean;
   drawLayeredTerrain(
     mesh: StreetChunk,
@@ -175,6 +172,7 @@ export interface StreetWebgpuLayeredPassHotMethods {
         detailLayers: number[];
         detailReady: boolean;
         controlView?: GPUTextureView;
+        sectorViews?: readonly GPUTextureView[];
       }
     | undefined;
   layeredGroup(
@@ -185,11 +183,13 @@ export interface StreetWebgpuLayeredPassHotMethods {
       firstMip,
       inspectionLayers,
       controlView,
+      sectorViews,
     }: {
       views: GPUTextureView[];
       firstMip: number;
       inspectionLayers?: GPUTexture[];
       controlView?: GPUTextureView;
+      sectorViews?: readonly GPUTextureView[];
     },
     clampTint: boolean,
     clampMask: boolean,
@@ -376,11 +376,7 @@ export const streetWebgpuLayeredPassHot: StreetWebgpuLayeredPassHotMethods &
     color: StreetTextureHandle,
     bounds: Bounds,
     normal: StreetTextureHandle,
-    relief?: {
-      image: StreetSectorReliefImage;
-      packed: StreetTextureHandle;
-      atlas: StreetTextureHandle[];
-    },
+    relief?: TerrainSectorInputs,
   ) {
     if (!this.pass || !this.terrainPipelines.has(surface)) return false;
     const handles: (StreetTextureHandle | undefined)[] = [
@@ -402,7 +398,7 @@ export const streetWebgpuLayeredPassHot: StreetWebgpuLayeredPassHotMethods &
     const colorMip = { firstMip: this.textureFirstMip(mesh), slots: sectorColorSlots };
     let bound: ReturnType<StreetWebgpuPreview["layeredViews"]>;
     let hasRelief = false;
-    if (relief?.atlas.length) {
+    if (!this.supportsSectorBlendDetail && relief?.atlas.length) {
       if (!this.hasTextureInput(relief.packed))
         this.installTexture(relief.packed, relief.image, undefined, true);
       handles[streetWebgpuTerrainReliefTextureSlot] = relief.packed;
@@ -412,9 +408,12 @@ export const streetWebgpuLayeredPassHot: StreetWebgpuLayeredPassHotMethods &
     }
     bound ??= this.layeredViews(handles, undefined, false, false, colorMip);
     if (!bound) return false;
+    const view = sectorViews(this, relief, bound);
+    const maps = view?.mask;
+    hasRelief ||= Boolean(view?.atlas || maps);
     const group = this.layeredGroup(
       bounds,
-      hasRelief ? "sector-page-relief" : "sector-page",
+      maps ? `sector-surface:${maps.join(":")}` : hasRelief ? "sector-page-relief" : "sector-page",
       bound,
       true,
       true,
@@ -428,9 +427,15 @@ export const streetWebgpuLayeredPassHot: StreetWebgpuLayeredPassHotMethods &
         values[offset + 1] = bottom - this.worldOrigin[1];
         values[offset + 2] = 1 / (bounds[3] - bounds[0]);
         values[offset + 3] = 1 / (bounds[4] - bounds[1]);
-        values[layout.active] = hasRelief
-          ? streetWebgpuTerrainSectorPageMode.relief
-          : streetWebgpuTerrainSectorPageMode.baked;
+        if (maps) {
+          values[layout.masks] = maps[0];
+          values[layout.masks + 1] = maps[1];
+        }
+        values[layout.active] = maps
+          ? streetWebgpuTerrainSectorPageMode.surface
+          : hasRelief
+            ? streetWebgpuTerrainSectorPageMode.relief
+            : streetWebgpuTerrainSectorPageMode.baked;
         if (hasRelief && relief) {
           const [x, y] = relief.image.origin;
           values[layout.reliefProjection] = (left - x) / terrainSectorMeters;
@@ -606,10 +611,32 @@ export const streetWebgpuLayeredPassHot: StreetWebgpuLayeredPassHotMethods &
       material.normals?.strength.some((gain, i) => gain > 0 && !normals?.[i])
     )
       return;
+    // The fifth layer can become resident independently of the local
+    // material. Keep its colour and height while the other maps stream.
+    const sectorMode = streetWebgpuTerrainSectorPageMode;
+    let maps: readonly [number, number] | undefined;
+    let pageMode: number = sectorBlend ? sectorMode.blend : 0;
+    if (
+      this.supportsSectorBlendDetail &&
+      sectorBlend?.normal &&
+      this.useTextureInput(sectorBlend.normal)
+    ) {
+      const sectorNormal = this.textureForDraw(sectorBlend.normal);
+      if (sectorNormal) {
+        sectorNormal.surfaceFrame = this.frame;
+        bound.sectorViews = [sectorNormal.view];
+        bound.inspectionLayers?.push(sectorNormal.texture);
+        pageMode = sectorMode.blendNormal;
+        const view = sectorViews(this, sectorBlend.relief, bound, sectorNormal.view);
+        maps = view?.mask;
+        if (maps) pageMode = sectorMode.blendSurface;
+        else if (view?.atlas) pageMode = sectorMode.blendRelief;
+      }
+    }
     const parallaxMode = parallax?.fixedPrimary
       ? terrainParallaxControls.fixedPrimaryMode
       : Number(Boolean(parallax));
-    const mode = `${Number(Boolean(heights))}:${Number(Boolean(atlas))}:${Number(Boolean(sectorBlend))}:${Number(Boolean(tint))}:${Number(vertexTint)}:${parallaxMode}:${bound.detailLayers.join(":")}`;
+    const mode = `${Number(Boolean(heights))}:${Number(Boolean(atlas))}:${pageMode}:${maps?.join(":") ?? ""}:${Number(Boolean(tint))}:${Number(vertexTint)}:${parallaxMode}:${bound.detailLayers.join(":")}`;
     const sectorProjection = [0, 0, 0, 0];
     if (sectorBlend) {
       const [left, bottom, , right, top] = sectorBlend.bounds;
@@ -621,7 +648,7 @@ export const streetWebgpuLayeredPassHot: StreetWebgpuLayeredPassHotMethods &
     const build = () => {
       const vertex = vertexTint ? material.vertexTint : undefined,
         sector = tint ? material.tint : undefined;
-      const parallaxOrigin = parallax?.origin;
+      const parallaxOrigin = material.parallax?.origin;
       return [
         ...material.primary,
         ...sectorProjection,
@@ -636,7 +663,7 @@ export const streetWebgpuLayeredPassHot: StreetWebgpuLayeredPassHotMethods &
         material.maskUV ?? 0,
         Number(Boolean(material.vertexWeightUV)),
         Number(Boolean(heights)),
-        sectorBlend ? streetWebgpuTerrainSectorPageMode.blend : 0,
+        pageMode,
         Number(bound.detailReady),
         Number(Boolean(normals?.some(Boolean))),
         0,
@@ -655,8 +682,8 @@ export const streetWebgpuLayeredPassHot: StreetWebgpuLayeredPassHotMethods &
         ...(vertex?.amount ?? [0, 0, 0, 0]),
         parallaxOrigin ? parallaxOrigin[0] - this.worldOrigin[0] : 0,
         parallaxOrigin ? parallaxOrigin[1] - this.worldOrigin[1] : 0,
-        0,
-        0,
+        maps?.[0] ?? 0,
+        maps?.[1] ?? 0,
         ...(material.grazingRoughness ?? [0, 0, 0, 0]),
         ...(parallax?.center ?? [0, 0, 0, 0]),
         ...(parallax?.depthScale ?? [0, 0, 0, 0]),
@@ -713,7 +740,7 @@ export const streetWebgpuLayeredPassHot: StreetWebgpuLayeredPassHotMethods &
       this.roadSurfaceSampler,
       // Terrain PXM uses a separate height march that the table shader does
       // not implement. Road parallax has its own branch in the shared shader.
-      parallax || material.spxStatic || (material.spxLocal && details) || overlay
+      sectorBlend || parallax || material.spxStatic || (material.spxLocal && details) || overlay
         ? undefined
         : "layered-terrain",
       normal?.view,
@@ -1196,11 +1223,13 @@ export const streetWebgpuLayeredPassHot: StreetWebgpuLayeredPassHotMethods &
       firstMip,
       inspectionLayers,
       controlView,
+      sectorViews,
     }: {
       views: GPUTextureView[];
       firstMip: number;
       inspectionLayers?: GPUTexture[];
       controlView?: GPUTextureView;
+      sectorViews?: readonly GPUTextureView[];
     },
     clampTint: boolean,
     clampMask: boolean,
@@ -1224,6 +1253,10 @@ export const streetWebgpuLayeredPassHot: StreetWebgpuLayeredPassHotMethods &
       resident.surfaceSampler === surfaceSampler &&
       resident.terrainNormal === terrainNormal &&
       resident.controlView === controlView &&
+      (resident.sectorViews === sectorViews ||
+        Boolean(
+          resident.sectorViews && sectorViews && sameBindings(resident.sectorViews, sectorViews),
+        )) &&
       sameBindings(views, resident.views)
     ) {
       if (inspectionLayers) this.inspectionLayers.set(resident.group, inspectionLayers);
@@ -1270,6 +1303,16 @@ export const streetWebgpuLayeredPassHot: StreetWebgpuLayeredPassHotMethods &
               },
             ]
           : []),
+        ...(this.supportsSectorBlendDetail
+          ? Object.values(streetWebgpuSectorBlendBindings).map((binding, i) => ({
+              binding,
+              resource:
+                sectorViews?.[i] ??
+                (binding >= streetWebgpuSectorBlendBindings.atlas
+                  ? this.emptyDetailArray
+                  : this.fallback.view),
+            }))
+          : []),
       ],
     });
     variants[firstMip] = {
@@ -1280,6 +1323,7 @@ export const streetWebgpuLayeredPassHot: StreetWebgpuLayeredPassHotMethods &
       surfaceSampler,
       terrainNormal,
       controlView,
+      sectorViews,
       group,
     };
     if (
@@ -1424,15 +1468,19 @@ export const streetWebgpuLayeredPassHot: StreetWebgpuLayeredPassHotMethods &
     const generate = sources.some(
       (source) => source.staged && source.staged.levels.length < mipLevelCount,
     );
+    // The block decoder writes the encoded bytes into an unorm render
+    // target. Sampling still uses the sRGB view, just like a single map.
+    const decodeColor = sources.some((s) => s.staged?.terrainBc1);
     const texture = this.device.createTexture({
       size: [width, height, sources.length],
+      viewFormats: decodeColor && format === "rgba8unorm-srgb" ? ["rgba8unorm"] : undefined,
       format,
       mipLevelCount,
       usage:
         GPUTextureUsage.COPY_SRC |
         GPUTextureUsage.COPY_DST |
         GPUTextureUsage.TEXTURE_BINDING |
-        (generate ? GPUTextureUsage.RENDER_ATTACHMENT : 0),
+        (generate || decodeColor ? GPUTextureUsage.RENDER_ATTACHMENT : 0),
     });
     for (const [layer, source] of sources.entries()) {
       if (source.staged) this.writeTextureLevels(texture, source.staged, layer);

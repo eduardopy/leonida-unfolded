@@ -582,6 +582,14 @@ export const streetWorldTextureSelectionHot: StreetWorldTextureSelectionHotMetho
       for (const [id, bounds] of textureBounds) {
         if (this.textures.get(id) === null || !inView(bounds, streetHorizon)) continue;
         rankPage(id, bounds);
+        if (
+          visibleSectorPages &&
+          this.webgpuPreview?.supportsSectorBlendDetail &&
+          roadDetailVisible(bounds)
+        ) {
+          const page = this.textures.get(id);
+          if (page && this.sectorReliefs.has(page)) visibleSectorPages.add(id);
+        }
       }
     }
     const rankedPages = textureOrder(dynamic, dynamicTextureLimit);

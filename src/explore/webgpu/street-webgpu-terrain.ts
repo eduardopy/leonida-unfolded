@@ -1,3 +1,5 @@
+import { sectorSurfaceShader } from "./street-webgpu-sector-surface";
+import type { TerrainSectorInputs } from "./street-webgpu-sector-views";
 import { streetWebgpuRoadTableShader } from "./street-webgpu-road";
 import { terrainWaterShader } from "./street-webgpu-terrain-water";
 import type { StreetTextureHandle } from "../materials/street-texture-handle";
@@ -7,6 +9,7 @@ import {
   terrainSurfaceNormal,
   spxUv3StaticLayout as spxLayout,
   terrainParallaxControls as pxm,
+  streetVegetationDither as gradientNoise,
 } from "../materials/street-material-constants";
 import { terrainSectorMeters } from "../world/street-grid";
 import {
@@ -23,8 +26,10 @@ import {
   type TerrainLayers,
 } from "../terrain/street-terrain-material";
 import {
+  streetWebgpuFrameQuality,
   streetWebgpuTerrainNormalBinding,
   streetWebgpuTerrainParallaxControlBinding,
+  streetWebgpuSectorBlendBindings,
   streetWebgpuTerrainNormalSamplerBinding,
   streetWebgpuTerrainTable as terrainTable,
   streetWebgpuTerrainMaskSamplerBinding,
@@ -40,7 +45,12 @@ export type StreetWebgpuTerrainInputs = {
   mask?: StreetTextureHandle;
   maskClamp: boolean;
   atlas?: StreetTextureHandle;
-  sectorBlend?: { texture: StreetTextureHandle; bounds: Bounds };
+  sectorBlend?: {
+    texture: StreetTextureHandle;
+    bounds: Bounds;
+    normal?: StreetTextureHandle;
+    relief?: TerrainSectorInputs;
+  };
   parallaxControl?: StreetTextureHandle;
   surfaceNormal?: StreetTextureHandle;
   details?: readonly StreetTextureHandle[];
@@ -69,9 +79,19 @@ fn sampleSurfaceNormal(v: Vertex) -> vec2f {
 `;
 }
 
-export const streetWebgpuTerrainShader = (separateControl: boolean) => `
+export const streetWebgpuTerrainShader = (separateControl: boolean, sectorDetail = false) => `
 ${terrainWaterShader}
 @group(2) @binding(${streetWebgpuTerrainMaskSamplerBinding}) var terrainMaskSampler: sampler;
+${
+  sectorDetail
+    ? `
+@group(2) @binding(${streetWebgpuSectorBlendBindings.normal}) var sectorSurface: texture_2d<f32>;
+@group(2) @binding(${streetWebgpuSectorBlendBindings.relief}) var sectorFields: texture_2d<f32>;
+@group(2) @binding(${streetWebgpuSectorBlendBindings.atlas}) var sectorAtlas: texture_2d_array<f32>;
+${sectorSurfaceShader}
+`
+    : ""
+}
 ${separateControl ? `@group(2) @binding(${streetWebgpuTerrainParallaxControlBinding}) var parallaxControl: texture_2d<f32>;` : ""}
 
 fn terrainDetailGain(fine: vec3f, coarse: vec3f) -> f32 {
@@ -101,49 +121,66 @@ fn unpackTerrainNormal(rg: vec2<f32>, strength: f32) -> vec3<f32> {
 fn terrainSurfaceChannels(sampled: vec4f) -> vec3f {
   return sampled.bag; // height, tint control, roughness
 }
-fn terrainParallaxOffset(heightMap: texture_2d<f32>, uv: vec2f, dx: vec2f, dy: vec2f, ray: vec2f, center: f32, steps: i32) -> vec2f {
-  if (steps <= 0 || dot(ray,ray) == 0.0) { return vec2(0.0); }
-  let start = ray * center;
-  // At a close grazing angle a single native step can skip a whole
-  // pebble. Resolve the ray at the coarser of a screen pixel or a height
-  // texel. Keep the original count for a small displacement footprint.
-  let size = vec2f(textureDimensions(heightMap));
-  let pixel = max(length(dx*size),length(dy*size));
-  let span = length(ray*size)/max(1.,pixel);
-  let count = clamp(span, f32(steps), ${pxm.marchLimit}.0);
-  let step = 1.0 / count;
-  let end = i32(ceil(count));
+// The SPX height reads share a pair of tangent frames. Select the same
+// frame for the coordinate and its footprint when fetching a layer.
+fn spxLayerUv(pair: vec4f, secondary: f32) -> vec2f {
+  return select(pair.xy, pair.zw, secondary == 1.);
+}
+fn spxHeight(source: texture_2d<f32>, secondary: f32, pair: vec4f, dx: vec4f, dy: vec4f) -> f32 {
+  return terrainSurfaceChannels(textureSampleGrad(source,baseSampler,spxLayerUv(pair,secondary),
+    spxLayerUv(dx,secondary),spxLayerUv(dy,secondary))).r;
+}
+fn spxWeightedSum(weight: vec4f, value: vec4f) -> f32 {
+  let xy = fma(weight.y,value.y,weight.x*value.x);
+  return fma(weight.w,value.w,fma(weight.z,value.z,xy));
+}
+fn terrainStepDither(pixel: vec2f, depth: f32, flags: u32) -> f32 {
+  let sampleIndex = flags >> ${streetWebgpuFrameQuality.temporalSampleShift}u;
+  let phase = f32((sampleIndex+${pxm.phaseOffset}u) & ${streetWebgpuFrameQuality.temporalSampleMask}u);
+  let pos = fma(vec2f(phase),vec2f(${pxm.phaseStride}),pixel);
+  let pattern = fract(${gradientNoise.scale}*fract(fma(${gradientNoise.x},pos.x,${gradientNoise.y}*pos.y)));
+  let strength = select(${pxm.spatialDither}.0,${pxm.temporalDither}.0,(flags & ${streetWebgpuFrameQuality.temporalEnabled}u) != 0u);
+  return pattern*(strength*saturate(1.-depth*${pxm.ditherDepthScale}));
+}
+fn terrainParallaxOffset(heightMap: texture_2d<f32>, uv: vec2f, dx: vec2f, dy: vec2f,
+    ray: vec2f, amplitude: f32, center: f32, steps: i32, dither: f32) -> vec2f {
+  if (steps <= 0 || amplitude == 0.0) { return vec2(0.0); }
+  let start = ray * (center * amplitude);
+  let descent = ray * -amplitude;
+  let step = 1.0 / (f32(steps) + dither);
+  let delta = descent * step;
+  var point = uv + start;
+  let first = terrainSurfaceChannels(textureSampleGrad(heightMap,baseSampler,point,dx,dy)).r;
   var lastHeight = 1.0;
-  let first = terrainSurfaceChannels(textureSampleGrad(heightMap,baseSampler,uv+start,dx,dy)).r;
   var lastGap = lastHeight - (first+${pxm.initialHeightEpsilon});
   if (lastGap <= 0.0) { return start; }
+  let end = min(steps,${pxm.marchLimit});
   for (var i = 1; i <= end; i++) {
-    let travel = min(1., f32(i) * step);
-    let level = 1.0-travel;
-    let height = terrainSurfaceChannels(textureSampleGrad(heightMap,baseSampler,uv+start-ray*travel,dx,dy)).r;
+    point += delta;
+    let level = lastHeight - step;
+    let height = terrainSurfaceChannels(textureSampleGrad(heightMap,baseSampler,point,dx,dy)).r;
     let gap = level-height;
     if (gap <= 0.0 || i == end) {
       let divisor = lastGap-gap;
       var hit = height;
-      if (divisor > 0.0) { hit = (lastGap*level-lastHeight*gap)/divisor; }
-      hit = saturate(hit);
-      return start-ray*(1.0-hit);
+      if (divisor > 0.0) { hit = fma(lastGap,level,-lastHeight*gap)*(1.0/divisor); }
+      return fma(descent,vec2f(1.0-saturate(hit)),start);
     }
     lastHeight = level;
     lastGap = gap;
   }
-  return start-ray;
+  return start + descent;
 }
-fn terrainReliefField(slot: u32, field: u32) -> f32 {
+fn terrainReliefField(fields: texture_2d<f32>, slot: u32, field: u32) -> f32 {
   let index = slot*${streetSectorRelief.tableRowTexels}u+field;
   let address = vec2<i32>(i32(index%${streetSectorRelief.mapSide}u),
     i32(index/${streetSectorRelief.mapSide}u)+${2 * streetSectorRelief.mapSide});
-  let bytes = vec4<u32>(round(255.0*textureLoad(roadHeight0,address,0)));
+  let bytes = vec4<u32>(round(255.0*textureLoad(fields,address,0)));
   return bitcast<f32>(bytes.x|(bytes.y<<8u)|(bytes.z<<16u)|(bytes.w<<24u));
 }
 // XYZ carries the tangent-space normal and W carries the linear albedo gain.
-fn terrainSectorRelief(uv: vec2<f32>, reciprocalDepth: f32, base: vec3<f32>) -> vec4<f32> {
-  let projection = road.secondary.xy + uv*road.secondary.zw;
+fn terrainSectorRelief(uv: vec2<f32>, reciprocalDepth: f32, base: vec3<f32>,
+    projection: vec2f, fields: texture_2d<f32>, detailAtlas: texture_2d_array<f32>) -> vec4<f32> {
   let planar = projection*${streetSectorRelief.planarScale}.0;
   let dx = dpdx(planar);
   let dy = dpdy(planar);
@@ -152,19 +189,20 @@ fn terrainSectorRelief(uv: vec2<f32>, reciprocalDepth: f32, base: vec3<f32>) -> 
   if (fade<=0.0) { return vec4(base,1.0); }
   let cell = clamp(vec2<i32>(uv*${streetSectorRelief.mapSide}.0),vec2(0),
     vec2(${streetSectorRelief.mapSide - 1}));
-  let rows = vec4<u32>(round(255.0*textureLoad(roadHeight0,cell,0)));
-  let weights = textureLoad(roadHeight0,cell+vec2(0,${streetSectorRelief.mapSide}),0);
+  let rows = vec4<u32>(round(255.0*textureLoad(fields,cell,0)));
+  let weights = textureLoad(fields,cell+vec2(0,${streetSectorRelief.mapSide}),0);
   var normal = base;
   var colorGain = 1.0;
   for (var lane=0u; lane<4u; lane++) {
     let row = rows[lane];
     let weight = weights[lane];
     if (row==0u || weight<=0.0) { continue; }
-    let scale = vec2(terrainReliefField(row,0u),terrainReliefField(row,1u));
-    let strength = terrainReliefField(row,2u);
-    let slice = i32(terrainReliefField(row,3u));
-    let atlas = textureSampleGrad(roadDetail,roadSurfaceSampler,planar*scale,slice,dx*scale,dy*scale);
-    let colorStrength = clamp(fade*terrainReliefField(row,4u),0.0,1.0);
+    let scale = vec2(terrainReliefField(fields,row,0u),terrainReliefField(fields,row,1u));
+    let strength = terrainReliefField(fields,row,2u);
+    let slice = i32(terrainReliefField(fields,row,3u));
+    if (slice < 0) { continue; }
+    let atlas = textureSampleGrad(detailAtlas,roadSurfaceSampler,planar*scale,slice,dx*scale,dy*scale);
+    let colorStrength = clamp(fade*terrainReliefField(fields,row,4u),0.0,1.0);
     colorGain *= 1.0-weight*colorStrength*(2.0*atlas.r-1.0);
     let mixAmount = clamp(fade*strength,0.0,1.0);
     let detailXY = (2.0*atlas.rg-1.0)*clamp(fade*max(1.0,strength),0.0,1.0)*weight;
@@ -173,7 +211,7 @@ fn terrainSectorRelief(uv: vec2<f32>, reciprocalDepth: f32, base: vec3<f32>) -> 
   }
   return vec4(normal,colorGain);
 }
-${terrainFragment(false, separateControl)}
+${terrainFragment(false, separateControl, sectorDetail)}
 `;
 
 export function streetWebgpuTerrainTableShader(arrayBindings: readonly number[]) {
@@ -289,7 +327,7 @@ function terrainArraySampler(
 }`;
 }
 
-function terrainFragment(batch: boolean, separateControl = false) {
+function terrainFragment(batch: boolean, separateControl = false, sectorDetail = false) {
   const controlMap = separateControl ? "parallaxControl" : "roadDetail";
   const sample = (name: string, role: number, sampler: string, uv: string) =>
     batch
@@ -320,12 +358,22 @@ ${
   }
   let road = row.material;`
     : `@fragment fn fragmentTerrain(v: Vertex) -> SceneFragment {
-  if (road.flags.w == ${streetWebgpuTerrainSectorPageMode.baked}.0 || road.flags.w == ${streetWebgpuTerrainSectorPageMode.relief}.0) {
+  if (road.flags.w == ${streetWebgpuTerrainSectorPageMode.baked}.0 || road.flags.w == ${streetWebgpuTerrainSectorPageMode.relief}.0 || road.flags.w==${streetWebgpuTerrainSectorPageMode.surface}.0) {
     let uv = (v.world.xy - road.primary.xy) * road.primary.zw;
     var color = textureSample(roadColor0,terrainMaskSampler,uv).rgb;
     var detail = unpackTerrainNormal(textureSample(roadNormal0,terrainMaskSampler,uv).rg,1.0);
-    if (road.flags.w==${streetWebgpuTerrainSectorPageMode.relief}.0) {
-      let relief = terrainSectorRelief(uv,v.position.w,detail);
+    if (road.flags.w!=${streetWebgpuTerrainSectorPageMode.baked}.0) {
+      let projection=road.secondary.xy+uv*road.secondary.zw;
+      ${
+        sectorDetail
+          ? `if(road.flags.w==${streetWebgpuTerrainSectorPageMode.surface}.0){
+        let surface=sampleSectorSurface(projection,1./v.position.w,vec2u(road.flags.xy),SectorMaterial(linearColor(color),detail,0.));
+        detail=surface.normal;
+        color=srgbColor(surface.color);
+      }`
+          : ""
+      }
+      let relief = terrainSectorRelief(uv,v.position.w,detail,projection,${sectorDetail ? "sectorFields,sectorAtlas" : "roadHeight0,roadDetail"});
       detail = relief.xyz;
       if (relief.w != 1.0) {
         color = srgbColor(linearColor(color)*relief.w);
@@ -366,6 +414,8 @@ ${
   var initialHeights = vec4f(.5);
   var sectorWeight = 0.0;
   var sectorColor = vec3(0.0);
+  let baseNormal = surfaceNormalOf(v);
+  var sectorNormal = baseNormal;
   if (road.flags.z != 0.0) {
     let h0 = terrainSurfaceChannels(${sample("roadHeight0", 5, "baseSampler", "uv0")});
     let h1 = terrainSurfaceChannels(${sample("roadHeight1", 6, "baseSampler", "uv1")});
@@ -380,12 +430,40 @@ ${
     ${
       batch
         ? ""
-        : `if (road.flags.w == ${streetWebgpuTerrainSectorPageMode.blend}.0) {
+        : `if (road.flags.w >= ${streetWebgpuTerrainSectorPageMode.blend}.0) {
       let uv = (v.world.xy-road.secondary.xy)*road.secondary.zw;
       let inset = vec2(0.5)/vec2f(textureDimensions(diffuse));
       let page = textureSample(diffuse,baseSampler,clamp(uv,inset,1.0-inset));
+      var pageHeight=page.a;
+      sectorColor = linearColor(page.rgb);
+      ${
+        sectorDetail
+          ? `if (road.flags.w >= ${streetWebgpuTerrainSectorPageMode.blendNormal}.0) {
+        var detail = unpackTerrainNormal(textureSample(sectorSurface,baseSampler,clamp(uv,inset,1.-inset)).rg,1.);
+        if (road.flags.w >= ${streetWebgpuTerrainSectorPageMode.blendRelief}.0) {
+          // The compact page is bounded by the mesh. Its fine detail is
+          // anchored to the whole sector, including across adjacent meshes.
+          let p = (v.world.xy-road.parallaxOrigin.xy)/${terrainSectorMeters}.0;
+          let projection=vec2f(p.x,1.-p.y);
+          if(road.flags.w==${streetWebgpuTerrainSectorPageMode.blendSurface}.0){
+            let surface=sampleSectorSurface(projection,1./v.position.w,vec2u(road.parallaxOrigin.zw),
+              SectorMaterial(sectorColor,detail,page.a));
+            sectorColor=surface.color;
+            detail=surface.normal;
+            pageHeight=surface.height;
+          }
+          let relief = terrainSectorRelief(uv,v.position.w,detail,projection,sectorFields,sectorAtlas);
+          detail = relief.xyz;
+          sectorColor *= relief.w;
+        }
+        let east = safeNormalize(vec3f(1.,0.,0.)-baseNormal*baseNormal.x);
+        let north = cross(baseNormal,east);
+        sectorNormal = safeNormalize(east*detail.x+north*detail.y+baseNormal*detail.z);
+      }`
+          : ""
+      }
       let auxiliary = v.decalBlendAndPlantLight.x;
-      let fifth = auxiliary * max(${roadHeightMinimumContribution}, page.a);
+      let fifth = auxiliary * max(${roadHeightMinimumContribution}, pageHeight);
       weights *= clamp(1.0-${terrainAuxiliaryBlend.localFadeScale}.0*(auxiliary-${terrainAuxiliaryBlend.localFadeStart}),0.0,1.0);
       let peak = max(max(fifth,max(max(weights.x,weights.y),max(weights.z,weights.w))),${roadWeightDenominatorMinimum});
       let fifthPowered = pow(fifth/peak,${terrainAuxiliaryBlend.power}.0)-${roadWeightBaseline};
@@ -393,7 +471,7 @@ ${
       let denominator = max(fifthPowered + dot(weights,vec4(1.0)),${roadWeightDenominatorMinimum});
       weights = clamp(weights/denominator,vec4(0.0),vec4(1.0));
       sectorWeight = clamp(fifthPowered/denominator+dot(weights,road.references),0.0,1.0);
-      sectorColor = linearColor(page.rgb);
+
     } else {`
     }
     weights /= max(max(max(weights.x,weights.y),max(weights.z,weights.w)),${roadWeightDenominatorMinimum});
@@ -408,57 +486,69 @@ ${
   } else {
     weights /= max(dot(weights,vec4(1.0)),${roadWeightDenominatorMinimum});
   }
-  let baseNormal = surfaceNormalOf(v);
   ${
     batch
       ? ""
       : `if (parallax) {
-    let uv = (v.world.xy-road.parallaxOrigin.xy)/${terrainSectorMeters}.0;
+    // Sampling mip zero inside the half-texel border clamps the repeating
+    // linear sampler to the edge of the control map.
+    let sectorUv = (v.world.xy-road.parallaxOrigin.xy)/${terrainSectorMeters}.0;
     let inset = vec2(0.5)/vec2f(textureDimensions(${controlMap}));
-    let controlUv = clamp(vec2(uv.x,1.0-uv.y),inset,1.0-inset);
+    let controlUv = clamp(vec2(sectorUv.x,1.0-sectorUv.y),inset,1.0-inset);
     let control = textureSampleLevel(${controlMap},baseSampler,controlUv,${separateControl ? "" : "0,"}0.0).r;
-    let fade = v.bitangentAndOpacity.w * (1.0-control);
+    let flags = u32(frame.viewport.z);
+    let bypass = (flags & ${streetWebgpuFrameQuality.terrainBypassControl}u) != 0u;
+    let fade = v.bitangentAndOpacity.w * select(1.0-control,1.0,bypass);
     let view = v.atlasUvOrParallax.xyz;
     let alternateXY = vec2f(v.roadTangent.w,v.decalBlendAndPlantLight.y);
-    let dx = mat4x2(dpdx(uv0),dpdx(uv1),dpdx(uv2),dpdx(uv3));
-    let dy = mat4x2(dpdy(uv0),dpdy(uv1),dpdy(uv2),dpdy(uv3));
     if (spxFrame) {
-      // Local SPX shifts both tangent frames by a weighted center. One
-      // sample of each packed height corrects that shift with the original
-      // blend weights. A normalized view divided by min(-1, z) is -view.
-      let scale = weights*road.parallaxRefine*(${pxm.layerWeightScale}*fade);
-      let depth = dot(scale,vec4f(1.));
+      // Accumulate scales in pairs, then apply the per-view falloff. Keep
+      // both rounded trial UVs as the origins of the final correction.
+      let scale = road.parallaxRefine*${pxm.layerWeightScale};
+      let depth = spxWeightedSum(weights.yxwz,scale.yxwz)*fade;
+      let center = spxWeightedSum(weights.yxwz,(scale*road.parallaxCenter).yxwz)*fade;
+      let rays = -vec4f(safeNormalize(view).xy,safeNormalize(vec3f(alternateXY,view.z)).xy);
+      let trial = fma(rays,vec4f(center),vec4f(uv,secondaryUv));
+      // Compute gradients of the shifted pair before the per-pixel gate.
+      // The height read thus includes variation in weights and fade.
+      let trialDx = dpdx(trial);
+      let trialDy = dpdy(trial);
       if (depth > 0.) {
-        let primaryRay = -safeNormalize(view).xy;
-        let alternateRay = -safeNormalize(vec3f(alternateXY,view.z)).xy;
-        let rays = mat4x2(mix(primaryRay,alternateRay,second.x),mix(primaryRay,alternateRay,second.y),
-          mix(primaryRay,alternateRay,second.z),mix(primaryRay,alternateRay,second.w));
-        let center = dot(scale,road.parallaxCenter);
         let shifted = vec4f(
-          terrainSurfaceChannels(textureSampleGrad(roadHeight0,baseSampler,uv0+rays[0]*center,dx[0],dy[0])).r,
-          terrainSurfaceChannels(textureSampleGrad(roadHeight1,baseSampler,uv1+rays[1]*center,dx[1],dy[1])).r,
-          terrainSurfaceChannels(textureSampleGrad(roadHeight2,baseSampler,uv2+rays[2]*center,dx[2],dy[2])).r,
-          terrainSurfaceChannels(textureSampleGrad(roadHeight3,baseSampler,uv3+rays[3]*center,dx[3],dy[3])).r);
-        let distance = center - ${pxm.spxRefinement}*depth*(1.-dot(weights,shifted));
-        uv0 += rays[0]*distance; uv1 += rays[1]*distance;
-        uv2 += rays[2]*distance; uv3 += rays[3]*distance;
+          spxHeight(roadHeight0,second.x,trial,trialDx,trialDy),
+          spxHeight(roadHeight1,second.y,trial,trialDx,trialDy),
+          spxHeight(roadHeight2,second.z,trial,trialDx,trialDy),
+          spxHeight(roadHeight3,second.w,trial,trialDx,trialDy));
+        let remaining = 1.-spxWeightedSum(weights,shifted);
+        let corrected = fma(rays*(-${pxm.spxRefinement}*depth),vec4f(remaining),trial);
+        uv0 = spxLayerUv(corrected,second.x);
+        uv1 = spxLayerUv(corrected,second.y);
+        uv2 = spxLayerUv(corrected,second.z);
+        uv3 = spxLayerUv(corrected,second.w);
       }
     } else {
+      // Use the original upper-left quad footprint throughout the walk.
+      let dx = mat4x2(dpdxCoarse(uv0),dpdxCoarse(uv1),dpdxCoarse(uv2),dpdxCoarse(uv3));
+      let dy = mat4x2(dpdyCoarse(uv0),dpdyCoarse(uv1),dpdyCoarse(uv2),dpdyCoarse(uv3));
       let stepReduction = saturate(v.atlasUvOrParallax.w);
-      let steps = i32(min(${pxm.maxSteps}.0,f32(i32(${pxm.baseSteps}.0-${pxm.uvStepReduction}.0*stepReduction))*fade));
+      let budget = i32(fma(-${pxm.uvStepReduction}.0,stepReduction,${pxm.baseSteps}.0));
+      let steps = i32(min(${pxm.maxSteps}.0,f32(budget)*fade));
+      let dither = terrainStepDither(v.position.xy,1.0/v.position.w,flags);
       let peak = max(max(weights.x,weights.y),max(weights.z,weights.w));
       let lane = select(select(select(0u,1u,weights.y==peak),2u,weights.z==peak),3u,weights.w==peak);
-      let otherFrame = second[lane] != 0.0;
-      let direction = safeNormalize(vec3f(select(view.xy,alternateXY,otherFrame),view.z));
-      let ray = direction.xy/min(${pxm.minimumViewZ},direction.z);
-      // The selected layer already supplies the leading factor of peak.
-      let amplitude = road.parallaxRefine[lane]*${pxm.layerWeightScale}*fade*pow(peak,4.0);
+      let primary = safeNormalize(view);
+      let alternate = safeNormalize(vec3f(alternateXY,view.z));
+      let ray = select(primary.xy,alternate.xy,second[lane] != 0.0)/min(${pxm.minimumViewZ},primary.z);
+      // One factor from the selected weight, three from the peak gate.
+      let gain = fade*saturate(peak*peak*peak);
+      let amplitude = road.parallaxRefine[lane]*((${pxm.layerWeightScale}*peak)*gain);
+      let center = road.parallaxCenter[lane];
       var offset = vec2(0.0);
       switch lane {
-        case 0u: { offset = terrainParallaxOffset(roadHeight0,uv0,dx[0],dy[0],ray*amplitude,road.parallaxCenter.x,steps); }
-        case 1u: { offset = terrainParallaxOffset(roadHeight1,uv1,dx[1],dy[1],ray*amplitude,road.parallaxCenter.y,steps); }
-        case 2u: { offset = terrainParallaxOffset(roadHeight2,uv2,dx[2],dy[2],ray*amplitude,road.parallaxCenter.z,steps); }
-        default: { offset = terrainParallaxOffset(roadHeight3,uv3,dx[3],dy[3],ray*amplitude,road.parallaxCenter.w,steps); }
+        case 0u: { offset = terrainParallaxOffset(roadHeight0,uv0,dx[0],dy[0],ray,amplitude,center,steps,dither); }
+        case 1u: { offset = terrainParallaxOffset(roadHeight1,uv1,dx[1],dy[1],ray,amplitude,center,steps,dither); }
+        case 2u: { offset = terrainParallaxOffset(roadHeight2,uv2,dx[2],dy[2],ray,amplitude,center,steps,dither); }
+        default: { offset = terrainParallaxOffset(roadHeight3,uv3,dx[3],dy[3],ray,amplitude,center,steps,dither); }
       }
       uv0 += offset; uv1 += offset; uv2 += offset; uv3 += offset;
     }
@@ -469,13 +559,16 @@ ${
     packedAlpha = vec4(post0.g,post1.g,post2.g,post3.g);
     roughness = vec4(post0.b,post1.b,post2.b,post3.b);
     localHeights = vec4(post0.r,post1.r,post2.r,post3.r);
+  }
+  // Remove the routed contribution once, even if the SPX control is still loading.
+  if (road.flags.w >= ${streetWebgpuTerrainSectorPageMode.blend}.0) {
     weights *= 1.0-road.references;
   }`
   }
   let spxDetailReady = spxStatic && road.featureFlags.x != 0.0;
   let materialDetailReady = (parallax || (spxFrame && !spxStatic)) && road.featureFlags.x != 0.0;
   var fineGain = vec4f(1.);
-  var resolvedNormal = vec3(0.0);
+  var resolvedNormal = select(vec3(0.0),sectorNormal,sectorWeight>0.0);
   if (road.featureFlags.y != 0.0 || spxDetailReady || materialDetailReady) {
     ${Array.from({ length: 4 }, (_, i) => {
       const lane = "xyzw"[i];
@@ -533,7 +626,7 @@ ${
           safeNormalize(v.secondaryBitangent),baseNormal);
         let secondaryWeights = weights*second;
         let direction = primary*(directions*(weights-secondaryWeights)) +
-          alternate*(directions*secondaryWeights) + baseNormal*sectorWeight;
+          alternate*(directions*secondaryWeights) + sectorNormal*sectorWeight;
         resolvedNormal = safeNormalize(direction);
         ${
           batch
@@ -559,7 +652,7 @@ ${
         if (any(secondWeights>vec4(0.0))) {
           direction += roadNormalInWorld(directions*secondWeights,v.secondaryTangent,baseNormal);
         }
-        direction += baseNormal * sectorWeight;
+        direction += sectorNormal * sectorWeight;
         if (dot(direction,direction)>.000001) { resolvedNormal = safeNormalize(direction); }
       } else {
         let tangent = safeNormalize(v.roadTangent.xyz);

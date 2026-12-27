@@ -71,6 +71,7 @@ import {
   streetWebgpuRoadSurfaceSamplerBinding,
   streetWebgpuTerrainNormalBinding,
   streetWebgpuTerrainParallaxControlBinding,
+  streetWebgpuSectorBlendBindings,
   streetWebgpuTerrainNormalSamplerBinding,
   streetWebgpuRoadTextureBindings,
   streetWebgpuRoadTintSamplerBinding,
@@ -190,6 +191,12 @@ export async function prepareStreetWebgpu(
   // PXM normally shares the detail array slot with its control. Keep that
   // path on devices without room for both after reserving shadow maps.
   const supportsTerrainParallaxDetail = maxTextureSlots > layeredTextures + 1;
+  // Shared surface maps supplement the baked sector when the device has room.
+  // Devices with fewer slots still get its colour, height and local layers.
+  const sectorSlots = Object.keys(streetWebgpuSectorBlendBindings).length;
+  const terrainSlots =
+    layeredTextures + Number(supportsTerrainSurfaceNormal) + Number(supportsTerrainParallaxDetail);
+  const supportsSectorBlendDetail = maxTextureSlots >= terrainSlots + sectorSlots;
   onStartup?.({ label: "Requesting the GPU device" });
   const device = await adapter.requestDevice({
     requiredFeatures,
@@ -198,9 +205,7 @@ export async function prepareStreetWebgpu(
         ? {
             maxSampledTexturesPerShaderStage: rendererReview.layeredTerrainTable
               ? maxTextureSlots
-              : layeredTextures +
-                Number(supportsTerrainSurfaceNormal) +
-                Number(supportsTerrainParallaxDetail),
+              : terrainSlots + (supportsSectorBlendDetail ? sectorSlots : 0),
           }
         : undefined,
   });
@@ -229,6 +234,7 @@ export async function prepareStreetWebgpu(
         supportsTerrainLipShadows,
         supportsTerrainSurfaceNormal,
         supportsTerrainParallaxDetail,
+        supportsSectorBlendDetail,
       ),
       lib,
     });
@@ -512,6 +518,19 @@ export async function prepareStreetWebgpu(
                 sampler: { type: "filtering" as const },
               },
             ]
+          : []),
+        ...(supportsSectorBlendDetail
+          ? Object.values(streetWebgpuSectorBlendBindings).map((binding) => ({
+              binding,
+              visibility: GPUShaderStage.FRAGMENT,
+              texture: {
+                sampleType: "float" as const,
+                viewDimension:
+                  binding >= streetWebgpuSectorBlendBindings.atlas
+                    ? ("2d-array" as const)
+                    : ("2d" as const),
+              },
+            }))
           : []),
       ],
     });
@@ -1741,6 +1760,7 @@ export async function prepareStreetWebgpu(
       roadLayout,
       supportsTerrainSurfaceNormal,
       supportsTerrainParallaxDetail,
+      supportsSectorBlendDetail,
       new Map(roomEntries),
       roomLayout,
       new Map(mipEntries),

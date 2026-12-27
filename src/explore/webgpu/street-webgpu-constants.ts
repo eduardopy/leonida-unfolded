@@ -507,6 +507,10 @@ export const streetWebgpuFrameQuality = {
   foliageCoverage: 1 << 0,
   softContact: 1 << 1,
   depthContact: 1 << 2,
+  terrainBypassControl: 1 << 3,
+  temporalEnabled: 1 << 4,
+  temporalSampleShift: 5,
+  temporalSampleMask: 63,
   directFoliageRaysWord: 51,
 } as const;
 export const streetWebgpuAtlasOriginFloats = 2;
@@ -681,6 +685,16 @@ export const streetWebgpuRoadSurfaceSamplerBinding = 21;
 export const streetWebgpuTerrainNormalBinding = 22;
 export const streetWebgpuTerrainNormalSamplerBinding = 23;
 export const streetWebgpuTerrainParallaxControlBinding = 24;
+export const streetWebgpuSectorBlendBindings = {
+  normal: 25,
+  relief: 26,
+  atlas: 27,
+  normals: 28,
+  secondaryNormals: 29,
+  colors: 30,
+  heights: 31,
+  secondaryHeights: 32,
+} as const;
 export const streetWebgpuRoadSurfaceAnisotropy = 4;
 // Wind foliage uses this footprint for color and tree normals. Grass
 // normals and both kinds of material maps use trilinear filtering.
@@ -748,6 +762,7 @@ export const streetWebgpuMaskedPaletteUniform = { maskScaleWord: 4, backBlendWor
 export const streetWebgpuTerrainSectorPageUniform = {
   projection: 0, // primary.xy = origin, primary.zw = inverse span size
   reliefProjection: 4, // secondary.xy = sector UV at page origin, secondary.zw = UV span
+  masks: 8 * 4, // flags.xy hold the source array masks on the sector-only pass.
   active: 8 * 4 + 3, // flags.w
   floats: 9 * 4,
 } as const;
@@ -759,7 +774,15 @@ export const streetWebgpuTerrainProjectionMode = {
   spxLocal: 4,
   localDpm: 5,
 } as const;
-export const streetWebgpuTerrainSectorPageMode = { baked: 1, relief: 2, blend: 3 } as const;
+export const streetWebgpuTerrainSectorPageMode = {
+  baked: 1,
+  relief: 2,
+  blend: 3,
+  blendNormal: 4,
+  blendRelief: 5,
+  blendSurface: 6,
+  surface: 7,
+} as const;
 export const streetWebgpuTerrainReliefTextureSlot = 5;
 export const streetWebgpuTerrainMaterialFloats = 31 * 4;
 export const streetWebgpuDetailNormalStrengthWord = 14 * 4;

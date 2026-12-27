@@ -34,6 +34,7 @@ export const streetTextureCacheVersions = {
   roadColorBlocks: 1,
   terrainLayerBlocks: 1,
   terrainLayerTiles: 1,
+  terrainColorMips: 1,
   terrainRgbaInput: 1,
   groundAuthoredMips: 1,
   materialRGBA: 4,

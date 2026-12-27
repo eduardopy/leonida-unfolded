@@ -485,7 +485,7 @@ export const streetWorldTextures: StreetWorldTexturesMethods & ThisType<StreetWo
           return !ground &&
             rendererReview.terrainBlockUpload &&
             this.webgpuPreview?.blockUntile?.terrainColors
-            ? bc1 | (rendererReview.terrainUntile ? tiled : 0)
+            ? bc1 | bc7 | (rendererReview.terrainUntile ? tiled : 0)
             : undefined;
         const height = id.startsWith(terrainHeightPrefix);
         const untile =
@@ -784,22 +784,19 @@ export const streetWorldTextures: StreetWorldTexturesMethods & ThisType<StreetWo
           if (slice !== null) this.textureSelectionDirty = true;
         }
       }
-      const expandColor =
-        !image &&
-        this.usesNativeRenderer &&
-        compressed?.format === "bc1" &&
-        isTerrainColorChain(id);
+      const terrainColor = !image && this.usesNativeRenderer && isTerrainColorChain(id);
+      const expandColor = terrainColor && compressed?.format === "bc1";
       const linearBlocks =
         !image &&
         this.usesNativeRenderer &&
         (recordedSlice !== undefined ||
           id.startsWith(layeredBatchPrefix) ||
           id.startsWith(terrainNormalPrefix) ||
-          (expandColor && id.startsWith(terrainColorPrefix)) ||
+          (terrainColor && id.startsWith(terrainColorPrefix)) ||
           id.startsWith(terrainHeightPrefix));
       const diffuseBlocks =
         (!image && this.usesNativeRenderer && id.startsWith(authoredDiffusePrefix)) ||
-        (expandColor && id.startsWith(terrainNativeColorPrefix));
+        (terrainColor && id.startsWith(terrainNativeColorPrefix));
       const standaloneFormat =
         weights && compressed?.format === "bc1"
           ? this.gpuMaterialFormats.bc1

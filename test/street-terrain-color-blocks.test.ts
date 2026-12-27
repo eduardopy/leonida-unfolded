@@ -14,6 +14,110 @@ import {
   type StreetBlockTexture,
 } from "../src/explore/terrain/street-terrain-material";
 
+test.each([98, 99])(
+  "terrain BC7 format %d keeps the largest level on upload, reload and CPU page reads",
+  async (format) => {
+    const side = 1024;
+    const id = "0x0000000000000002";
+    // The smaller mip precedes the base in this synthetic two-level pack.
+    const base = (side * side) / 4;
+    const bytes = new Uint8Array(base + side * side);
+    for (let i = 0; i < bytes.length; i += 16) {
+      bytes[i] = 0x40; // Mode 6, endpoint zero below.
+      bytes[i + 1] = i < base ? 0 : 63;
+    }
+    const source = new Archive("fixture", new Blob([bytes]));
+    const pack: Pack = {
+      source,
+      descriptors: [
+        {
+          id,
+          pack: source.path,
+          index: 0,
+          descriptorOffset: 0,
+          width: side,
+          height: side,
+          mode: 0x31b,
+          tileMode: 2,
+          mipCount: 2,
+          start: 0,
+          end: 1,
+          surface: { format, dimension: 1, depth: 1, mipLevels: 2 },
+        },
+      ],
+      offsets: [0, bytes.length],
+      addresses: [0],
+      eofAddress: bytes.length,
+      codecs: new Uint8Array(1),
+      padding: new Uint16Array(1),
+    };
+    const textures = new StreetTextures(new Map(), new Map([[source.path, pack]]));
+    const saved = new Map<string, StreetBlockTexture>();
+    const legacy = { width: side / 2, height: side / 2, rgba: new Uint8ClampedArray(side * side) };
+    const cache = {
+      get: async (kind: string, key: string) =>
+        kind === "blocks"
+          ? saved.get(key)
+          : key.startsWith("material-rgba-") || key.startsWith("terrain-authored-mips:")
+            ? legacy
+            : undefined,
+      put: (kind: string, key: string, entry: StreetBlockTexture) => {
+        if (kind === "blocks") saved.set(key, entry);
+      },
+    } as unknown as StreetAssetCache;
+    const loader = new StreetMaterialLoader({}, cache);
+    Object.assign(loader, { textures });
+    const original = globalThis.fetch;
+    globalThis.fetch = Object.assign(
+      (url: RequestInfo | URL, init?: RequestInit) =>
+        String(url).endsWith("/night-decode.wasm")
+          ? Promise.resolve(
+              new Response(Bun.file(new URL("../third-party/night-decode.wasm", import.meta.url))),
+            )
+          : original(url, init),
+      { preconnect: original.preconnect },
+    );
+    try {
+      for (const prefix of [terrainColorPrefix, terrainNativeColorPrefix]) {
+        const key = prefix + id;
+        const request = {
+          kind: "streetTexture" as const,
+          id: key,
+          ground: false,
+          epoch: 1,
+          terrainBlockUpload: true,
+          compression: formats.bc1 | formats.bc7,
+        };
+        const first = await loader.read(request);
+        const chain = first.event.compressed;
+        assert.ok(chain);
+        expect(chain.format).toBe("bc7");
+        expect(chain.levels.map((l) => [l.width, l.height, l.blocks.length, l.blocks[1]])).toEqual([
+          [1024, 1024, 1048576, 63],
+          [512, 512, 262144, 0],
+        ]);
+        expect(first.event.image).toBeNull();
+        const again = await loader.read({ ...request, nativeReload: 1 });
+        expect(again.event.cached).toBe(true);
+        expect(again.event.compressed).toBe(chain);
+        const fallback = await loader.read({ ...request, compression: formats.bc1 });
+        expect(fallback.event.compressed).toBeUndefined();
+        const image = fallback.event.image;
+        assert.ok(image?.authoredMips);
+        expect([image.width, image.height, image.authoredMips[0].width]).toEqual([1024, 1024, 512]);
+        expect(image.rgba[0]).toBeGreaterThan(image.authoredMips[0].rgba[0]);
+        const page = await loader.readTerrainInput(key, true);
+        assert.ok(page && "rgba" in page);
+        expect(page.width).toBe(side);
+        expect(page.rgba[0]).toBe(image.rgba[0]);
+        expect(page.authoredMips).toBeUndefined();
+      }
+    } finally {
+      globalThis.fetch = original;
+    }
+  },
+);
+
 test.each([71, 72])(
   "terrain color %d transfers blocks without replacing CPU page input",
   async (format) => {
@@ -69,11 +173,7 @@ test.each([71, 72])(
       };
       images.length = 0;
       const current = await loader.read(request);
-      // Native color and linear controls keep distinct decoded cache keys.
-      const decoded =
-        prefix === terrainColorPrefix
-          ? "terrain-authored-mips"
-          : `material-rgba-v${streetTextureCacheVersions.materialRGBA}`;
+      const decoded = `terrain-color-mips-v${streetTextureCacheVersions.terrainColorMips}`;
       expect(images).toEqual([`${decoded}:${request.id}`]);
       const page = await loader.readTerrainInput(request.id);
       assert.ok(current.event.image?.authoredMips);

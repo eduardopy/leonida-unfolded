@@ -413,8 +413,10 @@ export class StreetTextures {
         ? readCompressedWideWeights(pack, texture)
         : null;
     const color = surface.format;
-    const bc7 = diffuse ? 99 : 98;
-    // Only the full BC1 chain shares the authoredTerrainMips decode and mip policy.
+    const { bc7Linear, bc7Srgb } = streetTerrainBlocks;
+    const bc7 =
+      (color === bc7Srgb && (diffuse || authoredColor)) || (color === bc7Linear && !diffuse);
+    // Direct color uploads must keep the same full chain as the decoded page input.
     if (
       authoredColor &&
       (surface.mipLevels <= 1 ||
@@ -425,11 +427,11 @@ export class StreetTextures {
       (color === 72 && (diffuse || normal || authoredColor)) ||
       (color === 71 && (normal || authoredColor))
         ? color
-        : !authoredColor && color === bc7
-          ? bc7
+        : bc7
+          ? color
           : undefined;
     if (!codec) return null;
-    const format = codec === bc7 ? "bc7" : "bc1";
+    const format = bc7 ? "bc7" : "bc1";
     if (!(supported & compressedMaterialFormats[format])) return null;
     const tileLayout =
       surfaceChain && supported & compressedMaterialFormats.tiled
@@ -800,7 +802,8 @@ export class StreetTextures {
       if (role === "color" || role === "native-color") {
         const { pack, texture } = source;
         return (
-          (await authoredTerrainMips(pack, texture, terrainBaseOnly)) ?? readColor(pack, texture)
+          (await authoredTerrainMips(pack, texture, terrainBaseOnly, "color")) ??
+          readColor(pack, texture)
         );
       }
       if (role === "material-a" || role === "control-chain" || role === "diffuse-chain") {

@@ -1,5 +1,6 @@
 import {
   squareSignGlyphAtlasAddressBits,
+  streetTerrainBlocks,
   terrainRgbaLayout as rgbaPage,
   rectangularAlphaMaskLayout,
 } from "./street-material-constants";
@@ -800,14 +801,18 @@ export async function authoredTerrainMips(
   pack: Pack,
   texture: Texture,
   baseOnly = false,
+  usage: "color" | "data" = "data",
 ): Promise<StreetTextureImage | null> {
   if (texture.surface?.mipLevels === undefined) return null;
+  const { format } = texture.surface;
+  const bc7 =
+    format === streetTerrainBlocks.bc7Linear ||
+    (usage === "color" && format === streetTerrainBlocks.bc7Srgb);
   if (baseOnly) {
     // The projected page paths without a sampling footprint use the base
     // texels only. Read those bytes using the same verified packed layout.
     const side = Math.max(texture.width, texture.height);
-    const blocks =
-      texture.surface.format === 98 ? await readPoolBc16(pack, texture, side, 7) : null;
+    const blocks = bc7 ? await readPoolBc16(pack, texture, side, 7) : null;
     const base = blocks
       ? await decodeBc7Level(blocks)
       : await readPoolBc1(pack, texture, side, true);
@@ -815,8 +820,8 @@ export async function authoredTerrainMips(
   }
   let levels: Image[] | null = null;
   if (poolBlockFormat(texture) === 1) levels = await readPoolBc1Chain(pack, texture);
-  else if (texture.surface.format === 98) {
-    const blocks = await readPoolBc7Chain(pack, texture, 98);
+  else if (bc7) {
+    const blocks = await readPoolBc7Chain(pack, texture, format);
     if (blocks) {
       levels = [];
       for (const level of blocks) levels.push(await decodeBc7Level(level));

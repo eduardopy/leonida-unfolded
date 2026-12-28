@@ -3,6 +3,7 @@ import {
   terrainSectorWeightChannel,
   terrainSectorTopNormalMin,
   terrainTertiaryUvDescriptor,
+  terrainVertexColorDescriptor,
 } from "../materials/street-material-constants";
 import { emptyBounds } from "../../map/native-spatial";
 import {
@@ -12,11 +13,12 @@ import {
 } from "../terrain/street-dynamic-terrain";
 import type { Placement } from "./street-placement";
 import type { Vec3, AppearanceBuilder } from "./street-mesh-types";
-import { colorBinding } from "./street-mesh-layer-materials";
+import { colorBinding, terrainLayers } from "./street-mesh-layer-materials";
 import { systemReference } from "./street-drawable-pointers";
 import { packedVertexColor, uvStream } from "./street-drawable-vertices";
 import {
   terrainTangentStream,
+  hasTerrainSectorWeight,
   materialUVCoordinates,
   dynamicTangentStream,
 } from "./street-drawable-vertices";
@@ -60,7 +62,13 @@ export function fullTerrainSectorProjection(
   if (constants < 0 || auxiliary === undefined) return false;
   const rerouteWeightsOffset = 0x30;
   const projectionOffset = 0x70;
-  const topProjection = [1, 0, 1, 2];
+  // With full auxiliary coverage both UV1 mask samplers produce
+  // the same top projection. No local mask contributes to the output.
+  const maskSampling = data.getFloat32(
+    constants + projectionOffset + Float32Array.BYTES_PER_ELEMENT,
+    true,
+  );
+  const topProjection = [1, maskSampling === 1 ? 1 : 0, 1, 2];
   if (
     topProjection.some((value, i) => {
       const offset = i * Float32Array.BYTES_PER_ELEMENT;
@@ -191,6 +199,21 @@ export function appendDynamicTerrain(
   const blend = packedVertexColor(gpu, vertex, count, 0x30),
     extra = packedVertexColor(gpu, vertex, count, 0x34);
   if (!primary || !secondary || blend === undefined || extra === undefined) return false;
+  // A fully local cell can shade its four planes directly. Baking this
+  // drawable would discard its normal response at the surrounding seams.
+  // Preserve composition for any fifth layer, absent stream or unknown row.
+  if (
+    !auxiliaryOnly &&
+    fallback &&
+    control.tintUsesThirdUv &&
+    control.fields.maskUv === dpm.tertiaryUv &&
+    control.fields.tintSampling === dpm.repeatMaskSampling &&
+    !hasTerrainSectorWeight(gpu, vertex, count, control.fields.reroute) &&
+    packedVertexColor(gpu, vertex, count, terrainVertexColorDescriptor) !== undefined &&
+    uvStream(gpu, vertex, count, terrainTertiaryUvDescriptor) &&
+    terrainLayers(data, binding, false, true, placement)?.standaloneDpm
+  )
+    return false;
   const textureBounds = emptyBounds();
   let needsMask = false;
   for (let i = 0; i < count; i++) {
@@ -293,7 +316,7 @@ export function appendDynamicTerrain(
   const auxiliary = includeAuxiliary
     ? Uint8Array.from({ length: count }, (_, i) => gpu.getUint8(extra + i * 4 + 2) >>> 4)
     : undefined;
-  const tintStart = packedVertexColor(gpu, vertex, count, 4);
+  const tintStart = packedVertexColor(gpu, vertex, count, terrainVertexColorDescriptor);
   let localTint: ComposedTerrainSource["localTint"];
   if (control.authoredTint) {
     if (

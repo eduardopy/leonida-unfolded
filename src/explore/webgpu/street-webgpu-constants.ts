@@ -14,6 +14,9 @@ export const streetDisplay = {
   toeDenominator: 0.3,
 } as const;
 
+// Group 0 reserves one extra vec4 only in the Vite shader editing mode.
+export const streetWebgpuLiveValueBinding = 13;
+
 // Vertex-only slots shared by camera and shadow caster layouts.
 export const streetMotionBindings = {
   texture: 9,
@@ -52,6 +55,27 @@ export const streetReflectedSun = {
 // The viewer's sky and directional packets share a matte reference. Balance
 // them separately when the terrain material supplies its own roughness.
 export const streetLayeredDaylight = {
+  // Relative to the daytime gains. At grazing sun, a smaller part of
+  // the sky probe approximates local bounce and shadows stay cooler.
+  lowSunSkyScale: 0.26,
+  lowSunDiffuseScale: 1.35,
+  // Upper end of the grazing band in cosine of the mesh incidence.
+  reliefSunCosine: 0.24,
+  // Estimate warm indirect light at low sun. Loose stones also lose
+  // some of their open sky as surrounding surfaces block the light.
+  terrainBounceWeight: 0.32,
+  groundBounceWeight: 0.75,
+  shelteredSkyLoss: 0.28,
+  // Viewer estimates for loose, opaque scatter at low sun. The terrain
+  // gain peaks when the sun is behind the observer.
+  scatter: {
+    alignmentStart: 0.5,
+    visibleStart: 0.3,
+    visibleEnd: 0.88,
+    sideGain: 0.7,
+    partialShadeGain: 0.45,
+    sunColorWeight: 0.75,
+  },
   ambientGain: 1.7,
   directDiffuseGain: 1.36,
   reflectionGain: 0.86,
@@ -483,6 +507,10 @@ export const streetWebgpuFrameQuality = {
   foliageCoverage: 1 << 0,
   softContact: 1 << 1,
   depthContact: 1 << 2,
+  terrainBypassControl: 1 << 3,
+  temporalEnabled: 1 << 4,
+  temporalSampleShift: 5,
+  temporalSampleMask: 63,
   directFoliageRaysWord: 51,
 } as const;
 export const streetWebgpuAtlasOriginFloats = 2;
@@ -656,6 +684,17 @@ export const streetWebgpuTerrainMaskSamplerBinding = 17;
 export const streetWebgpuRoadSurfaceSamplerBinding = 21;
 export const streetWebgpuTerrainNormalBinding = 22;
 export const streetWebgpuTerrainNormalSamplerBinding = 23;
+export const streetWebgpuTerrainParallaxControlBinding = 24;
+export const streetWebgpuSectorBlendBindings = {
+  normal: 25,
+  relief: 26,
+  atlas: 27,
+  normals: 28,
+  secondaryNormals: 29,
+  colors: 30,
+  heights: 31,
+  secondaryHeights: 32,
+} as const;
 export const streetWebgpuRoadSurfaceAnisotropy = 4;
 // Wind foliage uses this footprint for color and tree normals. Grass
 // normals and both kinds of material maps use trilinear filtering.
@@ -671,6 +710,9 @@ export const streetWebgpuPlantSurface = {
   specBinding: 5,
   // Wind grass uses only alternate.x for coverage, leaving alternate.y free.
   terrainNormalBlendWord: 5,
+  // Single-layer batches have neither grass coverage nor tree cutouts.
+  batchReliefScaleWord: 4,
+  batchReliefBiasWord: 5,
   grazingWord: 7,
   specPresentWord: 9,
 } as const;
@@ -720,6 +762,7 @@ export const streetWebgpuMaskedPaletteUniform = { maskScaleWord: 4, backBlendWor
 export const streetWebgpuTerrainSectorPageUniform = {
   projection: 0, // primary.xy = origin, primary.zw = inverse span size
   reliefProjection: 4, // secondary.xy = sector UV at page origin, secondary.zw = UV span
+  masks: 8 * 4, // flags.xy hold the source array masks on the sector-only pass.
   active: 8 * 4 + 3, // flags.w
   floats: 9 * 4,
 } as const;
@@ -729,8 +772,17 @@ export const streetWebgpuTerrainProjectionMode = {
   spxStatic: 2,
   spxProjected: 3,
   spxLocal: 4,
+  localDpm: 5,
 } as const;
-export const streetWebgpuTerrainSectorPageMode = { baked: 1, relief: 2, blend: 3 } as const;
+export const streetWebgpuTerrainSectorPageMode = {
+  baked: 1,
+  relief: 2,
+  blend: 3,
+  blendNormal: 4,
+  blendRelief: 5,
+  blendSurface: 6,
+  surface: 7,
+} as const;
 export const streetWebgpuTerrainReliefTextureSlot = 5;
 export const streetWebgpuTerrainMaterialFloats = 31 * 4;
 export const streetWebgpuDetailNormalStrengthWord = 14 * 4;
@@ -752,6 +804,32 @@ export const streetWebgpuPackedTintAttributes = {
   vertexTint: 10,
   vertexStrideBytes: 2 * Float32Array.BYTES_PER_ELEMENT,
 } as const;
+
+// A single extra UNORM target belongs to the same depth-tested scene.
+// Alpha zero is empty. Two disjoint signed ranges encode the terrain
+// and receiver offsets along view Z, independent of the near plane.
+export const streetGroundContact = {
+  format: "rgba8unorm",
+  terrainCenter: 64,
+  receiverCenter: 192,
+  signedSteps: 63,
+  depthLimitMeters: 0.32,
+  receiverLimitMeters: 0.08,
+  fullRangeMeters: 10,
+  fadeEndMeters: 18,
+  peakHeightMeters: 0.014,
+  normalBiasPerMeter: 0.000075,
+  rayLengthPerMeter: 0.1,
+  depthWindowPerMeter: 0.0225,
+  firstPixel: 1,
+  initialDivisor: 32,
+  stepGrowth: 1.25,
+  tapLimit: 12,
+  phaseCount: 4,
+  maxPixels: 30,
+  hitTransmission: 0.5,
+} as const;
+
 export const streetWebgpuNearPropPrefetchMeters = 12;
 export const streetWebgpuNearPropPrefetchLimit = 2;
 const coarsePropMaximumSide = 128;

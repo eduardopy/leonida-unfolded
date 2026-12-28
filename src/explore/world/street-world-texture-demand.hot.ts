@@ -2,6 +2,7 @@ import { streetRendererTrace } from "../inspection/street-pipeline-trace";
 import type { StreetTextureHandle } from "../materials/street-texture-handle";
 import {
   streetWebgpuCanopyResidency,
+  streetWebgpuMeshRecovery,
   streetWebgpuTextureReloadSlots,
   streetWebgpuTextureReloadRetryMs,
   streetWebgpuTextureReloadIntervalMs,
@@ -14,6 +15,8 @@ import {
   dynamicTerrainPrefix,
   streetBlueNoiseId,
   isTerrainSurfaceChain,
+  batchDetail,
+  batchMasks,
   materialMaskChainPrefix,
   terrainHeightPrefix,
   type TerrainLayers,
@@ -31,6 +34,7 @@ import { type StreetWorld } from "./street-world";
 import {
   largestTerrainWeight,
   terrainWeightBudget,
+  terrainLoadingInputLimit,
   terrainTintLimit,
   terrainNormalLimit,
   canopyTextureLimit,
@@ -372,10 +376,11 @@ export const streetWorldTextureDemandHot: StreetWorldTextureDemandHotMethods &
         terrain.nativeLocalBlend ||
         terrain.parallax ||
         terrain.standaloneDpm;
-      if ((requiredTint && tint) || terrain.parallax) {
+      const control = terrain.parallax?.control;
+      if ((requiredTint && tint) || (control && !terrain.spxLocal)) {
         required = required.slice();
         if (requiredTint && tint) required.push(tint);
-        if (terrain.parallax) required.push(terrain.parallax.control);
+        if (control && !terrain.spxLocal) required.push(control);
       }
       if (this.terrainMissing.size && required.some((id) => this.terrainMissing.has(id))) continue;
       const mask = terrain.vertexWeightUV ? undefined : terrain.textures[0];
@@ -384,7 +389,7 @@ export const streetWorldTextureDemandHot: StreetWorldTextureDemandHotMethods &
       if (
         this.loading &&
         (weightPixels + extra > terrainWeightBudget ||
-          wanted.size + required.filter((id) => !wanted.has(id)).length > 27)
+          wanted.size + required.filter((id) => !wanted.has(id)).length > terrainLoadingInputLimit)
       )
         continue;
       if (mask) masks.add(mask);
@@ -403,6 +408,17 @@ export const streetWorldTextureDemandHot: StreetWorldTextureDemandHotMethods &
         // Groups outside road detail priority still cover visible ground.
         nativeSurfaceSources?.add(id);
         if (early) nativeEarlySurfaceSources!.add(id);
+      }
+      if (
+        control &&
+        terrain.spxLocal &&
+        this.webgpuPreview &&
+        !this.terrainMissing.has(control) &&
+        (!this.loading || wanted.size < terrainLoadingInputLimit || wanted.has(control))
+      ) {
+        wanted.add(control);
+        promote(control, focus);
+        nativeSurfaceSources?.add(control);
       }
       if (
         tint &&
@@ -440,9 +456,23 @@ export const streetWorldTextureDemandHot: StreetWorldTextureDemandHotMethods &
     for (const tint of tints) wanted.add(tint);
     for (const normal of normals) wanted.add(normal);
     let added = 0;
+    let detailArrays = 0;
+    let maskArrays = 0;
     for (const id of objectNormals) {
       if (this.loading && added >= 8) break;
       if (!wanted.has(id) && !this.terrainMissing.has(id)) {
+        // Nearby affine props may share diffuse keys or straddle the
+        // camera. Prioritize their independent arrays in distance order.
+        if (nativeEarlySurfaceSources) {
+          const limit = streetWebgpuMeshRecovery.foliageMaterials;
+          if (detailArrays < limit && id.startsWith(batchDetail.prefix)) {
+            nativeEarlySurfaceSources.add(id);
+            detailArrays++;
+          } else if (maskArrays < limit && id.startsWith(batchMasks.prefix)) {
+            nativeEarlySurfaceSources.add(id);
+            maskArrays++;
+          }
+        }
         wanted.add(id);
         added++;
       }
@@ -465,9 +495,26 @@ export const streetWorldTextureDemandHot: StreetWorldTextureDemandHotMethods &
       const page = this.textures.get(id);
       const relief = page && this.sectorReliefs.get(page);
       if (!relief || relief.atlasIds.some((atlasId) => this.terrainMissing.has(atlasId))) continue;
-      for (const atlasId of relief.atlasIds) {
-        wanted.add(atlasId);
-        nativeSurfaceSources?.add(atlasId);
+      const demand = (keys: readonly string[]) => {
+        for (const key of keys) {
+          wanted.add(key);
+          nativeSurfaceSources?.add(key);
+        }
+      };
+      demand(relief.atlasIds);
+      const maps = relief.image.surface;
+      if (
+        maps &&
+        this.webgpuPreview?.supportsSectorBlendDetail &&
+        ![maps.colors, maps.heights, maps.normals].some((group) =>
+          group.some((key) => this.terrainMissing.has(key)),
+        )
+      ) {
+        // A partial group cannot be sampled. Keep the baked page and
+        // fine atlas available without requesting the other groups.
+        demand(maps.colors);
+        demand(maps.heights);
+        demand(maps.normals);
       }
     }
     for (const key of waterCoverage) nativeSurfaceSources?.add(key);

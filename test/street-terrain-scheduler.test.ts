@@ -77,6 +77,7 @@ test("the helper gets the next ready sector page and a failed handoff retries lo
       shade.sectorPage!({
         source: { control: { id }, blend: true },
         inputs: {},
+        needed: new Set<number>(),
         u: new Float64Array(),
         v: new Float64Array(),
       } as Parameters<NonNullable<typeof shade.sectorPage>>[0]),

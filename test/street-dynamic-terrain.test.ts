@@ -1,3 +1,4 @@
+import { sectorSurface } from "../src/explore/terrain/street-sector-surface";
 import type { Placement } from "../src/explore/assets/street-placement";
 import assert from "node:assert/strict";
 import { test } from "bun:test";
@@ -17,6 +18,8 @@ import {
 } from "../src/explore/streaming/street-streaming-constants";
 import {
   terrainTexturePrefix,
+  detailAtlasSlicePrefix,
+  streetSectorRelief,
   terrainWeightPrefix,
   terrainRgbWeightPrefix,
 } from "../src/explore/terrain/street-terrain-material";
@@ -26,6 +29,7 @@ import { hasTerrainSectorWeight } from "../src/explore/assets/street-drawable-ve
 import {
   dpmTerrainControls,
   parallaxUv3GroundEffect,
+  projectedRoadEffect,
   uberGroundEffect,
   spxUv3StaticLayout,
   terrainParallaxControls,
@@ -352,17 +356,21 @@ test("a composed sector page preserves the local lane at zero auxiliary weight a
   const sectorColor = pixel(0, 0, 255, 255);
   const sectorNormal = pixel(50, 200, 0, 255);
   let sectorAvailable = true;
+  let tinted = false;
+  const sharedTint = pixel(96, 128, 160, 255);
   let surfaceGain = 1;
   const input = async (key: string) =>
     key.endsWith(":sector")
       ? sectorAvailable
         ? sectorColor
         : null
-      : key.includes(":height:")
-        ? packed
-        : key.includes(":normal:")
-          ? sectorNormal
-          : local;
+      : key.includes(":tint:")
+        ? sharedTint
+        : key.includes(":height:")
+          ? packed
+          : key.includes(":normal:")
+            ? sectorNormal
+            : local;
   const cache = new (class extends DynamicTerrainSectorCache {
     override async read() {
       return {
@@ -381,11 +389,15 @@ test("a composed sector page preserves the local lane at zero auxiliary weight a
               gain: 1,
               bias: 0,
               strength: 1,
-              tint: undefined,
+              tint: tinted
+                ? { tintGain: 1, tintAmount: 1, correctionAmount: 0, correctionGain: 1 }
+                : undefined,
               normalGain: 1,
               pageAlphaGain: 1,
               surfaceGain,
-              relief: undefined,
+              relief: tinted
+                ? { slice: 2, scaleX: 2, scaleY: 4, strength: 0.5, colorStrength: 0.25 }
+                : undefined,
               color: "sector",
               normal: "sector-normal",
               height: "sector-height",
@@ -445,7 +457,7 @@ test("a composed sector page preserves the local lane at zero auxiliary weight a
   const blend = await bakeDynamicTerrain(blendSource, input, async () => undefined, cache);
   assert(blend);
   assert.deepEqual(Array.from(blend.rgba.slice(0, 4)), [0, 0, 255, 128]);
-  assert.equal(blend.detailNormal, undefined);
+  assert.deepEqual(Array.from(blend.detailNormal!.slice(0, 4)), [50, 200, 50, 200]);
   // The dominant layer retains its authored gain for blending alpha.
   surfaceGain = 0.25;
   packed.rgba[3] = 192;
@@ -458,6 +470,41 @@ test("a composed sector page preserves the local lane at zero auxiliary weight a
   assert(close?.detailNormal);
   assert.deepEqual(Array.from(close.rgba.slice(0, 4)), [0, 0, 255, 255]);
   assert.deepEqual(Array.from(close.detailNormal.slice(0, 4)), [50, 200, 50, 200]);
+  // Adjacent local and mixed pages share the same sRGB tint, tangent
+  // normal and relief table. The blend page still carries its own height.
+  tinted = true;
+  const nearby = await bakeDynamicTerrain(closeSource, input, async () => undefined, cache);
+  const mixed = await bakeDynamicTerrain(blendSource, input, async () => undefined, cache);
+  assert(nearby && mixed && mixed.sectorRelief && nearby.sectorRelief);
+  assert.deepEqual(mixed.rgba.slice(0, 3), nearby.rgba.slice(0, 3));
+  assert(mixed.rgba[0] > 0);
+  assert.equal(mixed.rgba[3], 143);
+  assert.deepEqual(mixed.detailNormal?.slice(0, 2), nearby.detailNormal?.slice(0, 2));
+  assert.deepEqual(mixed.sectorRelief.slices, [2]);
+  assert.deepEqual(mixed.sectorRelief.surface, nearby.sectorRelief.surface);
+  const { mapSide, tableRowTexels } = streetSectorRelief;
+  assert.equal(tableRowTexels, sectorSurface.row.surfaceGain + 1);
+  // The two footprints differ in size. Compare row data and the common
+  // southwest sample, including its interpolated sRGB tint.
+  const controls = (image: typeof mixed.sectorRelief) => {
+    const at = 2 * mapSide * mapSide * 4;
+    const fields = new DataView(image.rgba.buffer, at);
+    const read = (i: number) => fields.getFloat32(4 * i, true);
+    const { header, row, weightSide, samplesPerPoint } = sectorSurface;
+    const col = 0 - read(header.u);
+    const line = weightSide - 1 - read(header.v);
+    assert(col >= 0 && line >= 0 && col < read(header.width) && line < read(header.height));
+    const sample =
+      at + 4 * (read(header.start) + samplesPerPoint * (line * read(header.width) + col));
+    return {
+      gain: read(tableRowTexels + row.surfaceGain),
+      values: Array.from(image.rgba.slice(sample, sample + 11)),
+    };
+  };
+  const common = controls(mixed.sectorRelief);
+  assert.deepEqual(common, controls(nearby.sectorRelief));
+  assert.equal(common.gain, 0.25);
+  assert.deepEqual(common.values, [1, 1, 1, 1, 255, 0, 0, 0, 96, 128, 160]);
   sectorAvailable = false;
   assert.equal(await bake(), null);
 });
@@ -524,13 +571,15 @@ function layeredFixture(effect: number) {
 
 function pxmFixture(effect = parallaxUv3GroundEffect, atlas = false) {
   const { data, material, vector, key } = layeredFixture(effect);
-  const read = () => terrainLayers(data, material, false, atlas, {} as Placement);
+  const read = (
+    placement: Placement = { position: [0, 0, 0], rotation: [0, 0, 0, 1], scale: [1, 1] },
+  ) => terrainLayers(data, material, false, atlas, placement);
   vector(0x150, [1, 1, 1, 1]);
   vector(0x160, [1, 1, 1, 1]);
   vector(0x170, [1, 0.3, 1, 1]);
   vector(0x180, [1, 0, 0, 0]);
   vector(0x190, [0, 1, 1, 0]);
-  return { read, vector, key };
+  return { read, vector, key, data };
 }
 
 test("a sector page is needed for either a routed layer or a painted fifth weight", () => {
@@ -613,6 +662,47 @@ test("surface normal sampling stays independent of the layer UVs, tint and heigh
   assert.ok(read()?.parallax);
 });
 
+test("a routed SPX colour keeps its local height and secondary UV", () => {
+  const { read, vector } = pxmFixture(projectedRoadEffect, true);
+  const controls = spxUv3StaticLayout;
+  vector(controls.secondaryTransform, [1, 1, 0, 0]);
+  vector(controls.maskAndTintUv, [3, 0, 1, 1]);
+  vector(controls.displacementRefine, [1, 1, 1, 0.5]);
+  vector(controls.sectorReroute, [1, 0, 0, 1]);
+  const layer = read();
+  assert.ok(layer?.spxLocal && layer.parallax && layer.nativeLocalBlend);
+  assert.deepEqual(layer.sectorReroute, [1, 0, 0, 1]);
+  assert.deepEqual(layer.layerUV, [0, 0, 1, 0]);
+  assert.equal(layer.textures.length, 9);
+  assert.equal(layer.maskUV, 3);
+  vector(controls.sectorReroute, [0, 0.25, 0, 0]);
+  assert.equal(read(), undefined);
+  vector(controls.sectorReroute, [1, 0, 0, 0]);
+  vector(controls.displacementRefine, [0, 0, 0, 0]);
+  assert.equal(read(), undefined);
+});
+
+test("fixed primary PXM can route layers to the sector without a vertex tint", () => {
+  const { read, vector } = pxmFixture(fixedUVLandscapeEffect, true);
+  const controls = spxUv3StaticLayout;
+  vector(controls.layerFrame, [1, 1, 1, 1]);
+  vector(controls.maskAndTintUv, [3, 0, 1, 1]);
+  vector(controls.sectorReroute, [1, 0, 0, 1]);
+  vector(controls.vertexTintAmount, [0, 0, 0, 0]);
+  vector(controls.sectorTintAmount, [0.5, 0, 1, 1]);
+  vector(controls.sectorTintScale, [1, 1, 1, 1]);
+  const layer = read();
+  assert.ok(layer?.parallax?.fixedPrimary && layer.tint);
+  assert.equal(layer.vertexTint, undefined);
+  assert.deepEqual(layer.layerUV, [0, 0, 0, 0]);
+  assert.deepEqual(layer.sectorReroute, [1, 0, 0, 1]);
+  vector(controls.vertexTintAmount, [0, 0, NaN, 0]);
+  assert.equal(read(), undefined);
+  vector(controls.vertexTintAmount, [0, 0, 0, 0]);
+  vector(controls.sectorReroute, [0, 1.1, 0, 0]);
+  assert.equal(read(), undefined);
+});
+
 test("fixed primary terrain samples the second UV in its original normal frame", () => {
   const { read, vector } = pxmFixture(fixedUVLandscapeEffect, true);
   vector(spxUv3StaticLayout.layerFrame, [1, 1, 1, 1]);
@@ -638,6 +728,50 @@ test("PXM retains layers with disabled texture tint but rejects malformed active
   assert.equal(read(), undefined);
 });
 
+test("PXM samples the default atlas at the placed frequency and keeps signed roughness slopes", () => {
+  for (const effect of [parallaxUv3GroundEffect, fixedUVLandscapeEffect]) {
+    const { read, vector, data } = pxmFixture(effect, effect === fixedUVLandscapeEffect);
+    const layout = spxUv3StaticLayout;
+    vector(layout.layerFrame, [1, 1, 1, 1]);
+    vector(layout.normalStrength, [1, 1, 1, 1]);
+    const small = 0x1600;
+    data.setUint32(0x60, system + small, true);
+    const slot = 0x600 + layout.detailDefaultSlot * 8;
+    vector(layout.detailSlices, [1, 1, 2, 3]);
+    for (let i = 0; i < 4; i++)
+      vector(layout.detailLayer + i * layout.detailLayerBytes, [0, 0.75, i + 2, i + 3]);
+    const row = small + 2 * layout.detailRowBytes;
+    data.setFloat32(row + layout.detailColorStrength, 0.25, true);
+    data.setFloat32(row + layout.detailLowRoughness, -0.5, true);
+    data.setFloat32(row + layout.detailHighRoughness, 0.125, true);
+    assert.equal(read()?.detail, undefined); // A custom atlas must not silently become the default atlas.
+    data.setBigUint64(slot, 0n, true);
+    const surface = read({ position: [1, 2, 3], rotation: [0, 0, 0, 1], scale: [2, 1] });
+    assert.ok(surface?.parallax && surface.detail);
+    assert.deepEqual(surface.detail, {
+      textures: [1, 1, 2, 3].map((i) => detailAtlasSlicePrefix + i),
+      strength: [0, 0, 0.25, 0],
+      normalStrength: [0.75, 0.75, 0.75, 0.75],
+      roughnessLow: [0, 0, -0.5, 0],
+      roughnessHigh: [0, 0, 0.125, 0],
+      u: [4, 6, 8, 10],
+      v: [6, 8, 10, 12],
+    });
+    vector(layout.detailLayer + 2 * layout.detailLayerBytes, [0, 0, 4, 5]);
+    assert.equal(read()?.detail?.strength[2], 0);
+    assert.equal(read()?.detail?.roughnessLow?.[2], 0);
+    vector(layout.detailLayer + 2 * layout.detailLayerBytes, [1, 0, 4, 5]);
+    assert.equal(read()?.detail?.strength[2], 0.25);
+    vector(layout.detailSlices, [1, 1, layout.detailAtlasSliceCount, 3]);
+    assert.ok(read()?.parallax);
+    assert.equal(read()?.detail, undefined);
+    vector(layout.detailSlices, [1, 1, 2, 3]);
+    data.setFloat32(row + layout.detailLowRoughness, NaN, true);
+    assert.ok(read()?.parallax);
+    assert.equal(read()?.detail, undefined);
+  }
+});
+
 test("PXM keeps signed relief controls separate from layer selection and normal gain", () => {
   const { read, vector } = pxmFixture();
   const { reliefScale, reliefBias } = terrainParallaxControls;
@@ -655,6 +789,53 @@ test("PXM keeps signed relief controls separate from layer selection and normal 
   assert.ok(withoutGain);
   assert.equal(withoutGain.reliefScale, undefined);
   assert.deepEqual(withoutGain.reliefBias, offset);
+});
+
+test("atlas-backed DPM cells preserve four independent layers when the local tint is clamped", () => {
+  const { data, material, vector, key } = layeredFixture(vertexBlendedGroundEffect);
+  const read = (atlas = true) => terrainLayers(data, material, false, atlas, {} as Placement);
+  vector(dpmTerrainControls.maskAndTintSampling, [3, 0, 1, 1]);
+  vector(dpmTerrainControls.tintMode, [1, 1, 1, 1]);
+  vector(dpmTerrainControls.tintAmount, [1, 1, 0.5, 0.75]);
+  const surface = read();
+  assert.ok(surface?.standaloneDpm);
+  assert.equal(surface.maskUV, 3);
+  assert.deepEqual(surface.layerUV, [0, 0, 1, 0]);
+  assert.equal(surface.textures[0], terrainRgbWeightPrefix + key(2));
+  assert.equal(surface.tint?.texture, terrainTexturePrefix + "tint:" + key(16));
+  assert.equal(surface.tint?.uv, undefined);
+  assert.equal(surface.tint?.inset, false);
+  assert.ok(surface.sectorHeightBlend);
+  assert.equal(read(false), undefined);
+  vector(dpmTerrainControls.sectorReroute, [0, 0, 0.3, 0]);
+  assert.equal(read(), undefined);
+  vector(dpmTerrainControls.sectorReroute, [0, 0, 0, 0]);
+  vector(dpmTerrainControls.maskAndTintSampling, [3, 0, 1, 0]);
+  assert.equal(read(), undefined);
+});
+
+test("an atlas cell may repeat both mask and tint on UV3 only for local DPM layers", () => {
+  const { data, material, vector, key } = layeredFixture(vertexBlendedGroundEffect);
+  const read = (atlas = true) => terrainLayers(data, material, false, atlas, {} as Placement);
+  vector(dpmTerrainControls.layerUv, [1, 2, 2, 1]);
+  vector(dpmTerrainControls.maskAndTintSampling, [3, 0, 3, 0]);
+  vector(dpmTerrainControls.tintMode, [1, 1, 1, 1]);
+  vector(dpmTerrainControls.tintAmount, [1, 1, 0.5, 0.75]);
+  const surface = read();
+  assert.ok(surface?.standaloneDpm && surface.sectorHeightBlend);
+  assert.deepEqual(surface.layerUV, [0, 1, 1, 0]);
+  assert.equal(surface.maskUV, 3);
+  assert.equal(surface.tint?.texture, terrainTexturePrefix + "tint:" + key(16));
+  assert.equal(surface.tint?.repeat, true);
+  assert.equal(read(false), undefined);
+  vector(dpmTerrainControls.sectorReroute, [0, 0.25, 0, 0]);
+  assert.equal(read(), undefined);
+  vector(dpmTerrainControls.sectorReroute, [0, 0, 0, 0]);
+  vector(dpmTerrainControls.layerUv, [1, 2, 3, 1]);
+  assert.equal(read(), undefined);
+  vector(dpmTerrainControls.layerUv, [1, 2, 2, 1]);
+  vector(dpmTerrainControls.maskAndTintSampling, [3, 0, 3, 1]);
+  assert.equal(read(), undefined);
 });
 
 test("standalone DPM materials use reflected UV3 weights and separate packed heights", () => {

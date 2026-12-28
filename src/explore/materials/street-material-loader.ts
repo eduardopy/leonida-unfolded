@@ -19,6 +19,7 @@ import {
   dynamicTerrainPrefix,
   authoredDiffusePrefix,
   isTerrainBlockChain,
+  layeredBatchArray,
   isTerrainColorChain,
   isTerrainSurfaceChain,
   materialMaskChainPrefix,
@@ -27,7 +28,6 @@ import {
   streetBlueNoiseId,
   terrainSurfaceMip,
   terrainHeightPrefix,
-  terrainColorPrefix,
   terrainTexturePrefix,
   terrainWeightPrefix,
   type StreetBlockTexture,
@@ -82,6 +82,8 @@ function terrainUploadChain(
   )
     return false;
   const { levels, format } = chain;
+  const array = layeredBatchArray(id);
+  if (array && array.format !== format) return false;
   const base = levels[0];
   const mask = id.startsWith(materialMaskChainPrefix);
   const color = isTerrainColorChain(id);
@@ -95,8 +97,7 @@ function terrainUploadChain(
     levels.length > Math.floor(Math.log2(Math.max(base.width, base.height))) + 1 ||
     (mask && (format !== "bc7" || base.tileLayout)) ||
     (color &&
-      (format !== "bc1" ||
-        levels.length < 2 ||
+      (levels.length < 2 ||
         base.width * base.height < streetTerrainBlocks.minimumColorUploadTexels)) ||
     (levels.length === 1 && (mask || id.startsWith(authoredDiffusePrefix)))
   )
@@ -106,6 +107,7 @@ function terrainUploadChain(
     if (level.tileLayout) {
       const wide = level.tileLayout === "bc1Page" || level.tileLayout === "bc7Page";
       if (
+        array ||
         level !== base ||
         !(supported & compressedMaterialFormats.tiled) ||
         terrainBaseLayout(format, wide, width, height) !== level.tileLayout
@@ -115,9 +117,12 @@ function terrainUploadChain(
     if (
       level.width !== width ||
       level.height !== height ||
-      (color && (width % side !== 0 || height % side !== 0)) ||
+      (color && format === "bc1" && (width % side !== 0 || height % side !== 0)) ||
       level.blocks.byteLength !==
-        Math.ceil(width / side) * Math.ceil(height / side) * blockBytes[format]
+        Math.ceil(width / side) *
+          Math.ceil(height / side) *
+          blockBytes[format] *
+          (array?.count ?? 1)
     )
       return false;
     width = Math.max(1, width >> 1);
@@ -430,30 +435,34 @@ export class StreetMaterialLoader {
       id.startsWith("0x") &&
       Boolean((compression ?? 0) & compressedMaterialFormats.tiled);
     // Version decoded RGBA separately from compressed GPU blocks and meshes.
-    const imageKey = source?.sectorOnly
-      ? `sector-relief-v${streetTextureCacheVersions.sectorReliefImage}:${id}`
-      : ground
-        ? `ground-authored-mips-v${streetTextureCacheVersions.groundAuthoredMips}:${id}`
-        : glass
-          ? `glass-mip-chain:${id}`
-          : roadColor
-            ? `road-color-mips:${id}`
-            : id.startsWith(roadSurfaceTintPrefix)
-              ? `road-surface-tint-mips:${id}`
-              : id.startsWith(roadWeightPrefix)
-                ? `road-weight-mips:${id}`
-                : id.startsWith(terrainColorPrefix) ||
-                    id.startsWith(terrainTexturePrefix + "normal:") ||
-                    id.startsWith(terrainTexturePrefix + "height:") ||
-                    id.startsWith(terrainTexturePrefix + "weights:")
-                  ? `terrain-authored-mips:${id}`
-                  : id.startsWith(terrainTexturePrefix + "material-mask:")
-                    ? `material-mask-mips:${id}`
-                    : id.startsWith(signGlyphPrefix)
-                      ? `sign-glyph-atlas-v${streetTextureCacheVersions.signGlyphAtlas}:${id}`
-                      : nativeBaseColor
-                        ? `native-color-v${streetTextureCacheVersions.nativeMaterialMips}:${id}`
-                        : `material-rgba-v${streetTextureCacheVersions.materialRGBA}:${id}`;
+    // Older terrain colors can hold a budget-sized fallback without authored mips.
+    const imageKey = isTerrainColorChain(id)
+      ? `terrain-color-mips-v${streetTextureCacheVersions.terrainColorMips}:${id}`
+      : source?.sectorOnly
+        ? `sector-relief-v${streetTextureCacheVersions.sectorReliefImage}:${id}`
+        : ground
+          ? `ground-authored-mips-v${streetTextureCacheVersions.groundAuthoredMips}:${id}`
+          : glass
+            ? `glass-mip-chain:${id}`
+            : roadColor
+              ? `road-color-mips:${id}`
+              : id.startsWith(roadSurfaceTintPrefix)
+                ? `road-surface-tint-mips:${id}`
+                : id.startsWith(roadWeightPrefix)
+                  ? `road-weight-mips:${id}`
+                  : id.startsWith(terrainHeightPrefix) ||
+                      id.startsWith(terrainTexturePrefix + "indices:")
+                    ? `terrain-rgba-v${streetTextureCacheVersions.terrainRgbaInput}:${id}`
+                    : id.startsWith(terrainTexturePrefix + "normal:") ||
+                        id.startsWith(terrainTexturePrefix + "weights:")
+                      ? `terrain-authored-mips:${id}`
+                      : id.startsWith(terrainTexturePrefix + "material-mask:")
+                        ? `material-mask-mips:${id}`
+                        : id.startsWith(signGlyphPrefix)
+                          ? `sign-glyph-atlas-v${streetTextureCacheVersions.signGlyphAtlas}:${id}`
+                          : nativeBaseColor
+                            ? `native-color-v${streetTextureCacheVersions.nativeMaterialMips}:${id}`
+                            : `material-rgba-v${streetTextureCacheVersions.materialRGBA}:${id}`;
     let image: StreetTextureImage | null = null,
       compressed: StreetBlockTexture | null = null,
       cached = false;

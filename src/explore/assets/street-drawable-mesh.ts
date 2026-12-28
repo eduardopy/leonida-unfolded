@@ -4,6 +4,8 @@ import {
   grassWindMaterial,
 } from "./street-grass-material";
 import { encodeFacingGrass } from "./street-facing-grass";
+import { appendBatchTint, readBatchSurface } from "./street-batch-material";
+import { appendLayeredBatch, readLayeredBatch } from "./street-layered-batch";
 import { appendTerrainDecal } from "./street-terrain-decal";
 import { fitBladeCards } from "../foliage/street-blade-cards";
 import {
@@ -185,6 +187,7 @@ import {
 } from "./street-drawable-materials";
 import { uvStream, packedVertexColor } from "./street-drawable-vertices";
 import { readSpxUv3Static, spxUv3SharedLayers } from "./street-spx-uv3-static";
+import { prepareTerrainSeams } from "./street-terrain-seams";
 
 export function appendDrawable(
   { metadata, gpu }: Awaited<ReturnType<typeof drawableBlocks>>,
@@ -467,7 +470,7 @@ export function appendDrawable(
           vertices[(base + j) * 4 + 3] = nativeRegionTintMaterial;
           appearance.uv.push(0, 0);
         }
-        appearance.instanceBaseColor = true;
+        appearance.instanceBaseColor ??= true;
         appearance.spans.push({
           first,
           count: indices.length - first,
@@ -1070,18 +1073,25 @@ export function appendDrawable(
       }
       if (terrain?.vertexBlend && (!terrainChannels || (terrain.maskUV === 3 && !tintCoordinates)))
         terrain = undefined;
+      // The sector can share the local height blend on SPX and PXM.
+      // The displacement still needs a valid tangent frame.
+      if (terrain?.spxLocal && terrain.parallax && !normals) {
+        if (terrain.sectorReroute) terrain = undefined;
+        else terrain.parallax = undefined;
+      }
+      let sectorWeights: Uint8Array | undefined;
       if (terrain?.parallax && terrainChannels) {
         const { vertexDescriptor, packedColorBytes, blueByte, nibbleShift, fullWeight } =
           terrainSectorWeightChannel;
         const extra = packedVertexColor(gpu, v, vertexCount, vertexDescriptor);
         if (
-          (!localPxm && !terrain.parallax.fixedPrimary) ||
+          (!localPxm && !terrain.spxLocal && !terrain.parallax.fixedPrimary) ||
           extra === undefined ||
-          packedVertexColor(gpu, v, vertexCount, 4) === undefined ||
-          (terrain.parallax.fixedPrimary && hasTerrainSectorWeight(gpu, v, vertexCount))
-        )
-          terrain = undefined;
-        else {
+          packedVertexColor(gpu, v, vertexCount, 4) === undefined
+        ) {
+          if (terrain.spxLocal && !terrain.sectorReroute) terrain.parallax = undefined;
+          else terrain = undefined;
+        } else {
           const auxiliary = Uint8Array.from(
             { length: vertexCount },
             (_, i) =>
@@ -1091,6 +1101,7 @@ export function appendDrawable(
           const coverage = Uint8Array.from({ length: vertexCount }, (_, i) =>
             gpu.getUint8(extra + i * packedColorBytes + terrainParallaxControls.fadeComponent),
           );
+          sectorWeights = auxiliary;
           (appearance.decalBlend ??= []).push({ first: base, values: auxiliary });
           (appearance.decalOpacity ??= []).push({ first: base, values: coverage });
         }
@@ -1116,7 +1127,7 @@ export function appendDrawable(
           terrain.detail = undefined;
         }
       }
-      if (terrain?.vertexBlend && standaloneDpm) {
+      if (terrain?.standaloneDpm) {
         const transform = terrain.secondaryTransform;
         if (
           !terrainChannels ||
@@ -1675,7 +1686,8 @@ export function appendDrawable(
         } else {
           terrain.normals = undefined;
           terrain.surfaceNormal = undefined;
-          if (terrain.parallax) terrain = undefined;
+          if (terrain.spxLocal && !terrain.sectorReroute) terrain.parallax = undefined;
+          else if (terrain.parallax) terrain = undefined;
         }
       }
       const unresolvedVehiclePaint =
@@ -1687,7 +1699,23 @@ export function appendDrawable(
       const treeWindBump =
         appearance.authoredTreeNormals && cutout && effect === treeWindCutout.effect;
       const grassBump = appearance.authoredTreeNormals && cutout && (windGrass || staticGrass);
-      const foliageBump = treeWindBump || grassBump;
+      const batch =
+        appearance.authoredTreeNormals && appearance.foliage
+          ? readBatchSurface(data, binding, effect, bucket)
+          : undefined;
+      const layeredBatch =
+        appearance.authoredTreeNormals &&
+        appearance.foliage &&
+        !appearance.coarseGeometry &&
+        effect === dualLayerPropEffect &&
+        bucket === staticPropMaterialLayout.opaqueBucket &&
+        texture &&
+        primaryUV &&
+        uv?.offset === primaryUV.offset &&
+        uv.stride === primaryUV.stride
+          ? readLayeredBatch(data, binding, gpu, v, vertexCount, texture)
+          : undefined;
+      const foliageBump = treeWindBump || grassBump || !!batch || !!layeredBatch;
       let plantSurface: StreetPlantSurface | undefined;
       let bump: string | undefined;
       let bumpStrength: number | undefined;
@@ -1707,11 +1735,13 @@ export function appendDrawable(
         const vehicleNormalStrength = unresolvedVehiclePaint
           ? readVehiclePropPaintNormalStrength(data, binding)
           : undefined;
-        const normal = reflectedColorBinding(
-          data,
-          binding,
-          unresolvedVehiclePaint ? vehiclePropPaintNormal.bindingHash : normalBindingHash,
-        );
+        const normal =
+          layeredBatch?.normal ??
+          reflectedColorBinding(
+            data,
+            binding,
+            unresolvedVehiclePaint ? vehiclePropPaintNormal.bindingHash : normalBindingHash,
+          );
         if (
           normal &&
           normal !== neutralSurfaceNormalTexture &&
@@ -1723,9 +1753,17 @@ export function appendDrawable(
             (appearance.terrainTangents ??= []).push({ first: base, values: tangent });
             if (grassBump && normals && effect === grassBatchFacingWindEffect)
               encodeFacingGrass(gpu, v, base, vertexCount, vertices, normals, tangent);
-            bump = terrainTexturePrefix + "normal:" + normal;
+            bump = layeredBatch?.bump ?? terrainTexturePrefix + "normal:" + normal;
             if (unresolvedVehiclePaint) bumpStrength = vehicleNormalStrength;
-            if (foliageBump) {
+            if (layeredBatch) {
+              appendLayeredBatch(layeredBatch, vertexCount, base, vertices, appearance);
+              bumpStrength = layeredBatch.normalGain;
+              plantSurface = layeredBatch.material;
+            } else if (batch) {
+              appendBatchTint(batch, vertexCount, base, vertices, appearance);
+              bumpStrength = batch.normalGain;
+              plantSurface = batch.material;
+            } else if (foliageBump) {
               const grass = grassBump
                 ? readGrassNormalParameters(data, binding, windGrass)
                 : undefined;
@@ -1809,18 +1847,37 @@ export function appendDrawable(
                 );
           if (page) {
             terrain.parallax.origin = page.control.sector.origin;
-            if (
-              terrain.parallax.fixedPrimary ||
-              !hasTerrainSectorWeight(gpu, v, vertexCount, terrain.sectorReroute)
-            ) {
+            if (!hasTerrainSectorWeight(gpu, v, vertexCount, terrain.sectorReroute)) {
               // Keep the fifth term in the height normalization. With no
               // routed or painted contribution, its color page is unused.
               terrain.sectorHeightBlend = true;
+              if (
+                terrain.spxLocal &&
+                terrainChannels &&
+                normals &&
+                tintCoordinates &&
+                sectorWeights
+              ) {
+                prepareTerrainSeams(terrain, {
+                  vertices,
+                  base,
+                  indices,
+                  first,
+                  normals,
+                  primary: appearance.uv,
+                  uvStart,
+                  secondary: terrainChannels.coordinates,
+                  weights: terrainChannels.weights,
+                  third: tintCoordinates,
+                  sectorWeights,
+                });
+              }
             } else {
               terrain.sectorBlendPage = page.control.id;
               (appearance.dynamic ??= []).push(page);
             }
-          } else terrain = undefined;
+          } else if (terrain.spxLocal && !terrain.sectorReroute) terrain.parallax = undefined;
+          else terrain = undefined;
         }
         if (
           terrain &&
@@ -1907,6 +1964,8 @@ export function appendDrawable(
         span.plantSurface?.spec === plantSurface?.spec &&
         span.plantSurface?.terrainNormalBlend === plantSurface?.terrainNormalBlend &&
         span.plantSurface?.grazing === plantSurface?.grazing &&
+        span.plantSurface?.reliefScale === plantSurface?.reliefScale &&
+        span.plantSurface?.reliefBias === plantSurface?.reliefBias &&
         span.ground === ground &&
         span.cutout === cutout &&
         span.softFoliageEdges === softFoliageEdges &&

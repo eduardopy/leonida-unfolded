@@ -67,6 +67,28 @@ import {
   overviewCellsPerSide,
 } from "./street-world-render-inputs.hot";
 
+function sectorInputs(world: StreetWorld, page: StreetTextureHandle) {
+  const relief = world.sectorReliefs.get(page);
+  if (!relief) return;
+  const lookup = (ids: string[]) => {
+    const handles = ids.map((id) => world.terrainTextures.get(id));
+    return handles.every((t) => t !== undefined) ? handles : undefined;
+  };
+  const { image, packed, atlasIds } = relief;
+  const atlas = lookup(atlasIds);
+  if (!atlas) return;
+  const maps = world.webgpuPreview?.supportsSectorBlendDetail && image.surface;
+  const normals = maps && lookup(maps.normals);
+  const colors = maps && lookup(maps.colors);
+  const heights = maps && lookup(maps.heights);
+  return {
+    image,
+    packed,
+    atlas,
+    surface: normals && colors && heights ? { normals, colors, heights } : undefined,
+  };
+}
+
 type PrepareStreetChunkPainterInputs = {
   vegetationDraws: number;
   placedCanopyChildren: Set<Chunk>;
@@ -808,8 +830,6 @@ export function prepareStreetChunkPainter(frameVariables: PrepareStreetChunkPain
             sectorBounds && material.sectorPage && this.textures.get(material.sectorPage);
           const sectorNormal = sectorPage && this.detailNormals.get(sectorPage);
           if (sectorPage && sectorNormal && previewChunk) {
-            const relief = this.sectorReliefs.get(sectorPage);
-            const atlas = relief?.atlasIds.map((key) => this.terrainTextures.get(key));
             flush();
             if (
               previewChunk.drawTerrainSectorPage(
@@ -821,9 +841,7 @@ export function prepareStreetChunkPainter(frameVariables: PrepareStreetChunkPain
                 sectorPage,
                 sectorBounds,
                 sectorNormal,
-                relief && atlas?.every((texture) => texture !== undefined)
-                  ? { image: relief.image, packed: relief.packed, atlas }
-                  : undefined,
+                sectorInputs(this, sectorPage),
               )
             ) {
               if (trackNativeDetail) nativeDetailIndices += span.count;
@@ -842,12 +860,33 @@ export function prepareStreetChunkPainter(frameVariables: PrepareStreetChunkPain
             chunk.mesh,
             span,
             material,
-            Boolean(this.terrainDetailSupported),
+            Boolean(
+              this.terrainDetailSupported &&
+              (!material.parallax || this.webgpuPreview?.supportsTerrainParallaxDetail),
+            ),
             Boolean(previewChunk),
             atlas || undefined,
             blendPage || undefined,
           );
           if (selection) {
+            let layeredInputs = selection.inputs;
+            if (
+              blendPage &&
+              sectorBounds &&
+              this.webgpuPreview?.supportsSectorBlendDetail &&
+              layeredInputs.sectorBlend
+            ) {
+              const normal = this.detailNormals.get(blendPage);
+              if (normal)
+                layeredInputs = {
+                  ...layeredInputs,
+                  sectorBlend: {
+                    ...layeredInputs.sectorBlend,
+                    normal,
+                    relief: sectorInputs(this, blendPage),
+                  },
+                };
+            }
             flush();
             if (
               selection.readySpxNormals &&
@@ -857,7 +896,7 @@ export function prepareStreetChunkPainter(frameVariables: PrepareStreetChunkPain
                 span.count,
                 Boolean(span.singleSided),
                 nativeSurface,
-                selection.inputs,
+                layeredInputs,
               )
             ) {
               if (trackNativeDetail) nativeDetailIndices += span.count;

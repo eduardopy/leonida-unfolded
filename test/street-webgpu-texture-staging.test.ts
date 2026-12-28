@@ -1,6 +1,8 @@
 import { StreetWorld } from "../src/explore/world/street-world";
 import { compressedMaterialFormats as formats } from "../src/explore/streaming/street-capacity";
 import {
+  batchDetail,
+  batchMasks,
   terrainColorPrefix,
   terrainNativeColorPrefix,
   type StreetBlockTexture,
@@ -8,6 +10,7 @@ import {
 import { expect, test } from "bun:test";
 import { nativeCanopyAtlasPrefix } from "../src/explore/foliage/street-canopy-atlas";
 import type { StreetChunk } from "../src/explore/assets/street-mesh";
+import { streetWebgpuTextureResidencyHot } from "../src/explore/webgpu/street-webgpu-texture-residency.hot";
 import { StreetWebgpuPreview } from "../src/explore/webgpu/street-webgpu-preview";
 import {
   streetWebgpuCanopyResidency,
@@ -81,6 +84,63 @@ function stagingFixture() {
   }
   return { preview, target, arrival, install };
 }
+
+test("layered props charge and upload all array layers with one origin per plane per mip", () => {
+  const { preview } = stagingFixture();
+  preview["textureSources"].clear();
+  preview["textureSourceBytes"] = 0;
+  const writes: number[][] = [];
+  const device = {
+    device: {
+      queue: {
+        writeTexture({ origin, mipLevel }: GPUTexelCopyTextureInfo, bytes: Uint8Array) {
+          writes.push([mipLevel ?? 0, (origin as number[])[2], bytes.byteLength, bytes[0]]);
+        },
+      },
+    },
+  } as unknown as ThisParameterType<typeof streetWebgpuTextureResidencyHot.writeTextureLevels>;
+  let charge = 0;
+  for (const { format, prefix, count } of [batchDetail, batchMasks]) {
+    const key = prefix + Array(count).fill("0x0000000000000001").join(":");
+    for (const block of [true, false]) {
+      const size = block ? (format === "bc1" ? 8 : 16) : 4;
+      const side = block ? 4 : 1;
+      const kind = block ? (format === "bc1" ? "bc1-rgba-unorm" : "bc7-rgba-unorm") : "rgba8unorm";
+      const expected: number[][] = [];
+      const levels = [8, 4].map((width, mip) => {
+        const part = (width * width * size) / (side * side);
+        const bytes = new Uint8Array(count * part);
+        for (let i = 0; i < count; i++) {
+          bytes.fill(i + 1, part * i, part * (i + 1));
+          expected.push([mip, i, part, i + 1]);
+        }
+        return { width, height: block ? width : width * count, bytes };
+      });
+      const bad = { webgl: null };
+      preview["installTextureSource"](
+        bad,
+        [levels[0], { ...levels[1], bytes: levels[1].bytes.slice(1) }],
+        kind,
+        side,
+        size,
+        false,
+        key,
+      );
+      expect(preview["textureSources"].has(bad)).toBeFalse();
+      const handle = { webgl: null };
+      preview["installTextureSource"](handle, levels, kind, side, size, false, key);
+      const input = preview["textureSources"].get(handle)!;
+      expect(input.arrayLayers).toBe(count);
+      expect(input.levels.map((level) => level.height)).toEqual([8, 4]);
+      expect(input.bytes).toBe(levels[0].bytes.length + levels[1].bytes.length);
+      charge += input.bytes;
+      expect(preview["textureSourceBytes"]).toBe(charge);
+      writes.length = 0;
+      streetWebgpuTextureResidencyHot.writeTextureLevels.call(device, {} as GPUTexture, input);
+      expect(writes).toEqual(expected);
+    }
+  }
+});
 
 test("staging churn preserves a visible reload deferred by the current upload allowance", () => {
   const { preview, target, arrival, install } = stagingFixture();
@@ -196,26 +256,70 @@ test("repeating a draw refreshes a replacement source installed in the same fram
   expect(preview["textureInputChangeFrame"]).toBe(preview["frame"]);
 });
 
+function terrainStagingFixture(srgb: boolean) {
+  const { preview, target } = stagingFixture();
+  preview["forgetTextureSource"](target);
+  const [ballast] = preview["textureSources"].keys();
+  const id = (srgb ? terrainNativeColorPrefix : terrainColorPrefix) + "fixture";
+  Object.assign(preview, {
+    residency: { textureBytes: streetWebgpuTextureSourceBudgetBytes },
+    textureRecoveryLeases: { get: () => undefined, replaceSource: () => {}, release: () => {} },
+  });
+  const world = new StreetWorld(
+    null,
+    [0, 0, 0],
+    () => {},
+    () => {},
+    undefined,
+    false,
+    undefined,
+    undefined,
+    undefined,
+    preview,
+  );
+  return { preview, world, ballast, id };
+}
+
+test.each([false, true])(
+  "terrain BC7 keeps its blocks, mip levels and view format across reload, sRGB %j",
+  (srgb) => {
+    const { preview, world, id } = terrainStagingFixture(srgb);
+    const chain: StreetBlockTexture = {
+      format: "bc7",
+      levels: [
+        { width: 8, height: 8, blocks: new Uint8Array(64).fill(7) },
+        { width: 4, height: 4, blocks: new Uint8Array(16).fill(8) },
+      ],
+    };
+    world.terrainPending.add(id);
+    world.terrainWanted.add(id);
+    world.installTexture(id, null, false, chain);
+    const handle = world.terrainTextures.get(id)!;
+    const recipe = world.nativeTextureRecipes.get(handle)!;
+    const verify = () => {
+      const source = preview["textureSources"].get(handle)!;
+      expect(source.terrainBc1).toBeUndefined();
+      expect(source.format).toBe(srgb ? "bc7-rgba-unorm-srgb" : "bc7-rgba-unorm");
+      expect(source.bytes).toBe(80);
+      expect(source.sourceBytes).toBe(80);
+      expect(world.terrainTextureBytes).toBe(80);
+      expect(source.levels.map((level) => level.bytes)).toEqual(
+        chain.levels.map((level) => level.blocks),
+      );
+    };
+    verify();
+    preview["forgetTextureSource"](handle);
+    world.nativeReloadWanted = new Set([id]);
+    world.nativeReloads.set(1, { handle, recipe });
+    world.restoreNativeTexture(1, null, chain);
+    verify();
+  },
+);
+
 test.each([false, true])(
   "terrain BC1 staging retains RGBA charges and view format, sRGB %j",
   (srgb) => {
-    const { preview, target } = stagingFixture();
-    preview["forgetTextureSource"](target);
-    const [ballast] = preview["textureSources"].keys();
-    const id = (srgb ? terrainNativeColorPrefix : terrainColorPrefix) + "fixture";
-    Object.assign(preview, { residency: { textureBytes: streetWebgpuTextureSourceBudgetBytes } });
-    const world = new StreetWorld(
-      null,
-      [0, 0, 0],
-      () => {},
-      () => {},
-      undefined,
-      false,
-      undefined,
-      undefined,
-      undefined,
-      preview,
-    );
+    const { preview, world, ballast, id } = terrainStagingFixture(srgb);
     expect(world.textureRequestCompression(id, false)).toBeUndefined();
     const calls: unknown[] = [];
     const descriptors: GPUTextureDescriptor[] = [];
@@ -234,9 +338,10 @@ test.each([false, true])(
       },
       mipEncoder: {},
       missingShadowTextures: new WeakSet(),
-      textureRecoveryLeases: { get: () => undefined, replaceSource: () => {}, release: () => {} },
     });
-    expect(world.textureRequestCompression(id, false)).toBe(formats.bc1 | formats.tiled);
+    expect(world.textureRequestCompression(id, false)).toBe(
+      formats.bc1 | formats.bc7 | formats.tiled,
+    );
     expect(world.textureRequestCompression(id, true)).toBeUndefined();
     const chain: StreetBlockTexture = {
       format: "bc1",

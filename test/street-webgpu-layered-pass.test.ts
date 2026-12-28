@@ -1,9 +1,16 @@
+import {
+  sectorViews,
+  type TerrainSectorInputs,
+} from "../src/explore/webgpu/street-webgpu-sector-views";
 import assert from "node:assert/strict";
 import { test } from "bun:test";
+import { streetWebgpuTextureResidencyHot } from "../src/explore/webgpu/street-webgpu-texture-residency.hot";
 import { streetWebgpuLayeredPassHot } from "../src/explore/webgpu/street-webgpu-layered-pass.hot";
 import {
   streetWebgpuFrameFloats,
   streetWebgpuMaterialArrival,
+  streetWebgpuRoadDetailArrayBinding,
+  streetWebgpuTerrainParallaxControlBinding,
 } from "../src/explore/webgpu/street-webgpu-constants";
 import type { StreetWebgpuTerrainInputs } from "../src/explore/webgpu/street-webgpu-terrain";
 import type { StreetTextureHandle } from "../src/explore/materials/street-texture-handle";
@@ -422,6 +429,158 @@ test("terrain controls follow the surface layers and an arriving normal refreshe
   assert.equal(draw(), false);
 });
 
+test("PXM draws during atlas upload and refreshes both independent texture bindings", () => {
+  const usage = Object.getOwnPropertyDescriptor(globalThis, "GPUBufferUsage");
+  Object.defineProperty(globalThis, "GPUBufferUsage", {
+    configurable: true,
+    value: { UNIFORM: 1, COPY_DST: 2 },
+  });
+  try {
+    const handle = () => ({ webgl: null });
+    const control = handle(),
+      colors = Array.from({ length: 4 }, handle),
+      details = Array.from({ length: 4 }, handle);
+    const image = () => ({ texture: { createView: () => ({}) }, view: {} });
+    const textures = new Map<StreetTextureHandle, ReturnType<typeof image>>(
+      [...colors, control].map((h) => [h, image()]),
+    );
+    const inputs: StreetWebgpuTerrainInputs = {
+      material: {
+        ...material,
+        parallax: { control: "mask", center: [0, 0, 0, 0], depthScale: [1, 1, 1, 1] },
+        detail: {
+          textures: ["x", "x", "y", "x"],
+          u: [3, 3, 3, 3],
+          v: [4, 4, 4, 4],
+          strength: [0, 0, 0.5, 0],
+          normalStrength: [0, 0, 0.25, 0],
+          roughnessLow: [0, 0, 0.5, 0],
+          roughnessHigh: [0, 0, -0.5, 0],
+        },
+      },
+      colors,
+      details,
+      parallaxControl: control,
+      maskClamp: false,
+      vertexTint: false,
+    };
+    let ready = false,
+      atlasRequests = 0;
+    const atlas = image();
+    const uniforms: Float32Array[] = [];
+    const preview = {
+      ...streetWebgpuLayeredPassHot,
+      frame: 1,
+      pass: {},
+      terrainPipelines: new Set(["terrain"]),
+      textureFirstMip: () => 0,
+      textureInputChangeFrame: 0,
+      device: {
+        createBuffer: () => ({}),
+        queue: {
+          writeBuffer: (_b: unknown, _offset: number, values: Float32Array) =>
+            uniforms.push(values),
+        },
+        createBindGroup: ({ entries }: GPUBindGroupDescriptor) =>
+          new Map(Array.from(entries, (e) => [e.binding, e.resource])),
+      },
+      supportsTerrainParallaxDetail: true,
+      textures,
+      fallback: image(),
+      emptyDetailArray: {},
+      layeredViewTextures: new WeakMap(),
+      parallaxControlViews: new WeakMap(),
+      layeredMaterials: new WeakMap(),
+      useTextureInput: (h?: StreetTextureHandle) => !h || textures.has(h),
+      textureForDraw: (h: StreetTextureHandle) => textures.get(h),
+      roadDetailArray() {
+        atlasRequests++;
+        return ready ? { entry: atlas, layers: [0, 0, 1, 0] } : undefined;
+      },
+    };
+    const draw = () =>
+      preview.prepareLayeredTerrain({} as StreetChunk, inputs, 0) as unknown as Map<
+        number,
+        unknown
+      >;
+    const pending = draw();
+    assert.equal(pending.get(streetWebgpuRoadDetailArrayBinding), preview.emptyDetailArray);
+    assert.equal(
+      pending.get(streetWebgpuTerrainParallaxControlBinding),
+      textures.get(control)!.view,
+    );
+    assert.equal(uniforms[0][9 * 4], 0);
+    assert.equal(uniforms[0][9 * 4 + 2], 0);
+    ready = true;
+    const loaded = draw();
+    assert.equal(loaded.get(streetWebgpuRoadDetailArrayBinding), atlas.view);
+    assert.equal(
+      loaded.get(streetWebgpuTerrainParallaxControlBinding),
+      textures.get(control)!.view,
+    );
+    assert.equal(uniforms[1][9 * 4], 1);
+    assert.equal(uniforms[1][14 * 4 + 2], 0.25);
+    assert.equal(uniforms[1][32 * 4 + 2], 0.5);
+    assert.equal(uniforms[1][38 * 4 + 2], -0.5);
+    assert.equal(draw(), loaded);
+    textures.set(control, image());
+    const replaced = draw();
+    assert.notEqual(replaced, loaded);
+    assert.equal(
+      replaced.get(streetWebgpuTerrainParallaxControlBinding),
+      textures.get(control)!.view,
+    );
+    preview.supportsTerrainParallaxDetail = false;
+    atlasRequests = 0;
+    const shared = draw();
+    assert.equal(atlasRequests, 0);
+    assert.equal(shared.has(streetWebgpuTerrainParallaxControlBinding), false);
+    assert.equal(
+      shared.get(streetWebgpuRoadDetailArrayBinding),
+      preview.parallaxControlViews.get(textures.get(control)!.texture),
+    );
+    assert.equal(uniforms.at(-1)![9 * 4], 0);
+    textures.delete(control);
+    assert.equal(draw(), undefined);
+
+    // Local SPX has valid undistorted UVs. Neither an unavailable atlas nor
+    // a control queued for upload may make the entire surface disappear.
+    inputs.material = { ...inputs.material, spxLocal: true, nativeLocalBlend: true };
+    preview.supportsTerrainParallaxDetail = true;
+    ready = false;
+    const plain = draw();
+    assert.equal(plain.get(streetWebgpuRoadDetailArrayBinding), preview.emptyDetailArray);
+    preview.useTextureInput = () => true;
+    assert.equal(draw(), plain);
+    ready = true;
+    assert.equal(draw().get(streetWebgpuRoadDetailArrayBinding), atlas.view);
+    textures.set(control, image());
+    const displaced = draw();
+    assert.equal(displaced.get(streetWebgpuRoadDetailArrayBinding), atlas.view);
+    assert.equal(
+      displaced.get(streetWebgpuTerrainParallaxControlBinding),
+      textures.get(control)!.view,
+    );
+    assert.equal(uniforms.at(-1)![9 * 4 + 2], 0);
+
+    // The split UVs belong to the mesh. Uploading the displacement control
+    // must not switch the overlap on or off.
+    inputs.material = { ...inputs.material, spxSeam: true };
+    textures.delete(control);
+    assert.ok(draw());
+    assert.equal(uniforms.at(-1)![9 * 4 + 2], 1);
+    textures.set(control, image());
+    assert.equal(
+      draw().get(streetWebgpuTerrainParallaxControlBinding),
+      textures.get(control)!.view,
+    );
+    assert.equal(uniforms.at(-1)![9 * 4 + 2], 1);
+  } finally {
+    if (usage) Object.defineProperty(globalThis, "GPUBufferUsage", usage);
+    else Reflect.deleteProperty(globalThis, "GPUBufferUsage");
+  }
+});
+
 test("a terrain group reuses its current layers and validates the missing tail before any touches", () => {
   const handles = Array.from({ length: 6 }, (_, id) => ({ webgl: null, id }));
   const live = new Map<StreetTextureHandle, { surfaceFrame: number }>(
@@ -497,4 +656,180 @@ test("a terrain group reuses its current layers and validates the missing tail b
   touches.length = 0;
   assert.equal(draw(shared), false);
   assert.deepEqual(touches, []);
+});
+
+test("a new detail array can reuse all resident mips after staging eviction", () => {
+  const usage = Object.getOwnPropertyDescriptor(globalThis, "GPUTextureUsage");
+  Object.defineProperty(globalThis, "GPUTextureUsage", {
+    configurable: true,
+    value: { COPY_SRC: 1, COPY_DST: 2, TEXTURE_BINDING: 4, RENDER_ATTACHMENT: 8 },
+  });
+  try {
+    const a = { webgl: null },
+      b = { webgl: null };
+    const image = { width: 8, height: 8, mipLevelCount: 4, format: "bc7-rgba-unorm", usage: 1 };
+    const resident = { texture: image, frame: 3, bytes: 112, useOrder: 0 };
+    const copies: number[][] = [];
+    const writes: number[] = [];
+    const descriptors: GPUTextureDescriptor[] = [];
+    const preview = {
+      ...streetWebgpuTextureResidencyHot,
+      textureSequence: 2,
+      textures: new Map([[a, resident]]),
+      textureSources: new Map([
+        [b, { ...image, levels: [image, image, image, image], bytes: 112 }],
+      ]),
+      missingTextureInputs: new Set(),
+      detailIds: new WeakMap(),
+      nextDetailId: 0,
+      detailArrays: new Map(),
+      terrainTableDetailSources: new WeakMap(),
+      frame: 9,
+      textureBytes: 112,
+      textureUploadBytes: 0,
+      residency: { textureBytes: 1024 },
+      residentTextureLimit: () => 1024,
+      device: {
+        createTexture: (descriptor: GPUTextureDescriptor) => {
+          descriptors.push(descriptor);
+          return { ...image, createView: () => ({}) };
+        },
+        createCommandEncoder: () => ({
+          copyTextureToTexture: (
+            src: GPUTexelCopyTextureInfo,
+            dst: GPUTexelCopyTextureInfo,
+            size: number[],
+          ) => {
+            assert.equal(src.texture, image);
+            copies.push([src.mipLevel!, dst.mipLevel!, (dst.origin as number[])[2], ...size]);
+          },
+        }),
+      },
+      writeTextureLevels(_dst: unknown, _source: unknown, layer: number) {
+        writes.push(layer);
+      },
+    };
+    const prepare = (keys: StreetTextureHandle[]) =>
+      streetWebgpuLayeredPassHot.roadDetailArray.call(
+        preview as unknown as ThisParameterType<typeof streetWebgpuLayeredPassHot.roadDetailArray>,
+        keys,
+      );
+    image.usage = 0;
+    assert.equal(prepare([a, a, a, a]), undefined);
+    assert.ok(preview.missingTextureInputs.has(a));
+    preview.missingTextureInputs.clear();
+    image.usage = GPUTextureUsage.COPY_SRC;
+    const group = prepare([a, b, a, b]);
+    assert.deepEqual(group?.layers, [0, 1, 0, 1]);
+    assert.deepEqual(writes, [1]);
+    assert.deepEqual(copies, [
+      [0, 0, 0, 8, 8, 1],
+      [1, 1, 0, 4, 4, 1],
+      [2, 2, 0, 4, 4, 1],
+      [3, 3, 0, 4, 4, 1],
+    ]);
+    assert.equal(resident.frame, preview.frame);
+    assert.equal(resident.useOrder, 3);
+    assert.equal(preview.missingTextureInputs.size, 0);
+    assert.equal(preview.textureBytes, 336);
+    assert.equal(preview.textureUploadBytes, 224);
+    assert.equal(prepare([b, a, b, b])?.entry, group?.entry);
+    assert.equal(copies.length, 4);
+    assert.equal(prepare([a, a, a, a])?.entry.bytes, 112);
+    assert.equal(copies.length, 8);
+    assert.equal(descriptors.at(-1)?.usage, 7);
+    const color = { webgl: null };
+    const srgb = {
+      ...image,
+      format: "rgba8unorm-srgb",
+      levels: [image, image, image, image],
+      bytes: 112,
+      terrainBc1: true,
+    };
+    preview.textureSources.set(color, srgb);
+    assert.ok(prepare([color, color, color, color]));
+    assert.equal(descriptors.at(-1)?.usage, 15);
+    assert.deepEqual(descriptors.at(-1)?.viewFormats, ["rgba8unorm"]);
+  } finally {
+    if (usage) Object.defineProperty(globalThis, "GPUTextureUsage", usage);
+    else Reflect.deleteProperty(globalThis, "GPUTextureUsage");
+  }
+});
+
+test("nearby sector layers retain their order across mixed formats and missing inputs", () => {
+  const make = () => ({ webgl: null });
+  const a = make(),
+    b = make(),
+    c = make(),
+    d = make();
+  const uploads: StreetTextureHandle[][] = [];
+  const large = { width: 1024, height: 1024, format: "bc1-rgba-unorm" };
+  const bc7 = { ...large, format: "bc7-rgba-unorm" };
+  const small = { ...large, width: 512, height: 512 };
+  const sources = new Map([
+    [a, { levels: [large], ...large }],
+    [b, { levels: [bc7], ...bc7 }],
+    [c, { levels: [large], ...large }],
+    [d, { levels: [small], ...small }],
+  ]);
+  const fields = { view: {}, texture: {}, surfaceFrame: 0 };
+  const preview = {
+    frame: 3,
+    textureSources: sources,
+    textures: new Map(),
+    detailIds: new WeakMap([
+      [a, 11],
+      [b, 12],
+      [c, 13],
+      [d, 14],
+    ]),
+    detailArrays: new Map([
+      ["11,13", { sourceIds: [11, 13], texture: large }],
+      ["12", { sourceIds: [12], texture: bc7 }],
+      ["14", { sourceIds: [14], texture: small }],
+    ]),
+    missingTextureInputs: new Set(),
+    supportsSectorBlendDetail: true,
+    hasTextureInput: () => true,
+    textureForDraw: () => fields,
+    fallback: { view: {} },
+    emptyDetailArray: {},
+    roadDetailArray(handles: StreetTextureHandle[]) {
+      uploads.push(handles);
+      return { entry: { view: handles, texture: {} } };
+    },
+  };
+  const maps = { normals: [a, b, c], colors: [c, a], heights: [a, c, d] };
+  const input = { surface: maps, atlas: [b], packed: make() } as TerrainSectorInputs;
+  const bind = () => {
+    const bound: { sectorViews?: readonly GPUTextureView[] } = {};
+    const view = sectorViews(preview as unknown as Parameters<typeof sectorViews>[0], input, bound);
+    return { view, layers: bound.sectorViews?.slice(3) };
+  };
+  const ready = bind();
+  assert.deepEqual(ready.view?.mask, [2, 4]);
+  assert.deepEqual(ready.layers, [[a, c], [b], [c, a], [a, c], [d]]);
+  assert.equal(fields.surfaceFrame, 3);
+  maps.colors.push(a);
+  assert.equal(bind().view?.mask, undefined);
+  maps.colors.pop();
+  // CPU copies and individual textures may both disappear while the
+  // ordered arrays are still resident. The masks and layer order must hold.
+  sources.clear();
+  preview.frame++;
+  const reused = bind();
+  assert.deepEqual(reused.view, ready.view);
+  assert.deepEqual(reused.layers, ready.layers);
+  assert.equal(preview.missingTextureInputs.size, 0);
+  assert.equal(fields.surfaceFrame, preview.frame);
+  // Once the last backing array is evicted the input really is missing.
+  preview.detailArrays.delete("14");
+  const missing = bind();
+  assert.equal(missing.view?.mask, undefined);
+  assert.equal(missing.view?.atlas, true);
+  assert(preview.missingTextureInputs.has(d));
+  preview.supportsSectorBlendDetail = false;
+  uploads.length = 0;
+  assert.equal(bind().view, undefined);
+  assert.deepEqual(uploads, []);
 });

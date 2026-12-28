@@ -1,5 +1,20 @@
-import { streetWebgpuTemporal as settings } from "./street-webgpu-constants";
+import { streetNearPlane } from "../world/street-grid";
+import {
+  streetWebgpuFrameQuality as quality,
+  streetWebgpuTemporal as settings,
+} from "./street-webgpu-constants";
 import { TemporalResources, temporalUniformFloats } from "./street-webgpu-temporal";
+
+// The scene can retain its frame uniform across views. Replace both the
+// enable bit and the sample, including when switching back to spatial AA.
+export function withTerrainTemporalSample(flags: number, sample?: number) {
+  const mask = quality.temporalSampleMask;
+  const shift = quality.temporalSampleShift;
+  const cleared = flags & ~(quality.temporalEnabled | (mask << shift));
+  return sample === undefined
+    ? cleared
+    : cleared | quality.temporalEnabled | ((sample & mask) << shift);
+}
 
 export class TemporalCamera {
   readonly data = new Float32Array(temporalUniformFloats);
@@ -16,6 +31,7 @@ export class TemporalCamera {
     scale: number,
     width: number,
     height: number,
+    nearPlane = streetNearPlane,
   ) {
     const data = this.data;
     data.copyWithin(16, 0, 16);
@@ -28,6 +44,7 @@ export class TemporalCamera {
       alignment += data[4 * i + 3] * data[4 * i + 19];
     }
     if (
+      data[37] !== Math.fround(nearPlane) ||
       alignment < settings.cutForwardDot ||
       Math.hypot(data[32], data[33], data[34]) > settings.cutMeters
     )
@@ -36,13 +53,16 @@ export class TemporalCamera {
     // offset is small enough to lose significant bits in a float near 1.
     data[35] = scale - 1;
     data[36] = Math.min(settings.historyWeight, this.samples / (1 + this.samples));
-    const [x, y] = settings.offsets[this.samples++ % settings.offsets.length];
+    data[37] = nearPlane;
+    const sample = this.samples++ % settings.offsets.length;
+    const [x, y] = settings.offsets[sample];
     data[38] = x / settings.unitsPerPixel;
     data[39] = y / settings.unitsPerPixel;
     for (let i = 0; i < 16; i += 4) {
       frame[i] += (2 * data[38] * frame[i + 3]) / width;
       frame[i + 1] -= (2 * data[39] * frame[i + 3]) / height;
     }
+    return sample;
   }
 }
 
